@@ -39,7 +39,9 @@
         "doc",
         "test",
         "bug",
-        "review"
+        "review",
+        "design",
+        "ideas"
       ]
     }
   ],
