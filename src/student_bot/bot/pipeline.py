@@ -570,11 +570,22 @@ def _build_debug_payload(
     }
 
 
-# How many corpus chunks to merge into the LLM context when a web fetch
-# also fired. Hand-curated markdown (FAQ.md, etc.) often directly answers
-# the same question the web fetch was triggered for; pulling 2 top corpus
-# chunks gives the LLM a grounded baseline alongside the structured live
-# pages. The score floor keeps weak matches from displacing the web result.
+# Corpus chunks merged into the LLM context when a web fetch also fired.
+#
+# When the corpus passes the gate on its own, all of its reranked chunks are
+# merged: that is the context the bot answers from without the fetch, and a
+# fetch must not take it away. With a programme known the router fetches the
+# study plan for any question that names a study year ("Hur söker jag
+# studieuppehåll under år 2?"), and the answer to that one is in the corpus.
+#
+# When the corpus does not pass the gate, at most `_CORPUS_MERGE_KEEP` chunks
+# that clear `_CORPUS_MERGE_MIN_SCORE` are merged, so weak matches do not
+# crowd the fetched pages.
+#
+# The fetched chunks come first, then the corpus's in its own order. The two
+# kinds' scores are not comparable: study-plan and course-page chunks score
+# below corpus chunks even when the question is about them, so one sort over
+# both would bury the fetched page.
 _CORPUS_MERGE_KEEP = 2
 _CORPUS_MERGE_MIN_SCORE = 0.0
 
@@ -1059,18 +1070,19 @@ def answer(
             expanded_question=expanded_q,
             jargon_hits=jargon_hits,
         )
+    # Set when a fetch fired: the corpus's own gate, and which chunks were fetched.
+    corpus_gate: GateDecision | None = None
+    fetched_ids: set[str] = set()
     if web_result and web_result.chunks:
         web_candidates = list(web_result.chunks)
         web_rerank_t0 = time.monotonic()
         reranked_web = _rerank_web_chunks(cfg, expanded_q, lang, web_candidates)
         web_rerank_ms = int((time.monotonic() - web_rerank_t0) * 1000)
-        # Merge in the top corpus (Chroma) chunks instead of replacing them.
-        # The FAQ.md and other hand-curated markdown chunks often answer the
-        # very question that triggered the web fetch — silently dropping them
-        # was a bug. Take up to `_CORPUS_MERGE_KEEP` chunks whose rerank score
-        # clears `_CORPUS_MERGE_MIN_SCORE`, dedupe against the web set, and
-        # cap the merged list at `keep + corpus_merge_keep` so we don't
-        # blow the prompt budget.
+        fetched_ids = {c.chunk_id for c in reranked_web}
+        # Merge in the corpus (Chroma) chunks instead of replacing them: they
+        # often answer the very question that triggered the web fetch. Which
+        # ones is decided at `_CORPUS_MERGE_KEEP`; duplicates of the web set
+        # are dropped.
         merged = list(reranked_web)
         try:
             corpus_terms = corpus_programme_substrings_for_query(expanded_q)
@@ -1091,12 +1103,14 @@ def answer(
             # that scored high for the question's surface tokens) and
             # crowd the prompt with noise the LLM may then ground in.
             require_master_topic = _question_is_master_eligibility(expanded_q)
+            corpus_gate = evaluate_gate(cfg, corpus_result)
             added = 0
             for c in corpus_result.reranked:
-                if added >= _CORPUS_MERGE_KEEP:
-                    break
-                if c.rerank_score < _CORPUS_MERGE_MIN_SCORE:
-                    continue
+                if not corpus_gate.passed:
+                    if added >= _CORPUS_MERGE_KEEP:
+                        break
+                    if c.rerank_score < _CORPUS_MERGE_MIN_SCORE:
+                        continue
                 if require_master_topic and _master_intent_score_adjust(c) <= 0:
                     continue
                 key = _chunk_dedup_key(c)
@@ -1372,13 +1386,22 @@ def answer(
         numbered_body, cited = apply_citation_numbering(body, retrieval.reranked)
         sources_chunks = cited
 
+    # A fetch fired but the answer cites only corpus chunks: it is the answer
+    # the bot gives without the fetch, so it is about no admission round and
+    # its confidence is the corpus's. An uncited answer may rest on the fetch.
+    corpus_answer = bool(fetched_ids and sources_chunks) and not any(
+        c.chunk_id in fetched_ids for c in sources_chunks
+    )
+    if corpus_answer and corpus_gate is not None and corpus_gate.passed:
+        gate = corpus_gate
+
     # The defaulted-term note belongs to the body the frontends display
     # (`numbered_body`), not to `answer`, which is what memory and the log keep.
     # Only when the model answered with that term's study plan in its context.
     term_in_context = bool(defaulted_admission_term) and any(
         f"/{defaulted_admission_term}" in (c.source_url or "") for c in retrieval.reranked
     )
-    if not (answered and term_in_context):
+    if not (answered and term_in_context) or corpus_answer:
         defaulted_admission_term = None
     term_note = _defaulted_term_note(lang, defaulted_admission_term, channel)
     numbered_body += term_note

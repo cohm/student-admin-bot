@@ -84,12 +84,24 @@ class Case:
     question: str
     guards: str
     check: Callable[[object], str | None]  # None = pass, str = why it failed
+    # A programme the conversation has already established (memory or the picker).
+    program_prior: str | None = None
 
 
 def _names(*needles: str) -> Callable[[object], str | None]:
     def check(r):
         body = answer_body(r)
         return None if any(n in body for n in needles) else f"does not mention {needles[0]}"
+
+    return check
+
+
+def _cites(needle: str) -> Callable[[object], str | None]:
+    """The answer cites a source whose path or URL contains `needle`."""
+
+    def check(r):
+        cited = [f"{c.rel_source} {c.source_url}" for c in r.cited_chunks]
+        return None if any(needle in src for src in cited) else f"does not cite {needle}"
 
     return check
 
@@ -162,6 +174,31 @@ CASES: list[Case] = [
         "study plan with a year supplied",
         lambda r: None if r.answered else "refused",
     ),
+    # --- a known programme adds the study plan, it does not replace the corpus
+    Case(
+        "known-leave",
+        "known",
+        "Hur söker jag studieuppehåll under år 2?",
+        "a general question that names a study year keeps its corpus answer",
+        _cites("studieuppehall"),
+        program_prior="CTFYS",
+    ),
+    Case(
+        "known-reexam",
+        "known",
+        "Hur anmäler jag mig till omtentor i årskurs 2?",
+        "the same, for a question whose corpus chunks score below zero",
+        _names("Ladok"),
+        program_prior="CTFYS",
+    ),
+    Case(
+        "known-plan",
+        "known",
+        "Vilka kurser läser jag i årskurs 2?",
+        "the study plan still answers a programme question",
+        _cites("/student/kurser/program/CTFYS"),
+        program_prior="CTFYS",
+    ),
     # --- citations (#125, #126) ---------------------------------------------
     Case(
         "cite-list",
@@ -230,7 +267,9 @@ CASES: list[Case] = [
 
 @click.command()
 @click.option(
-    "--only", default=None, help="Run one group: role, studyplan, citations, glossary, refusal."
+    "--only",
+    default=None,
+    help="Run one group: role, studyplan, known, citations, glossary, refusal.",
 )
 @click.option("--show", is_flag=True, help="Print each answer body.")
 def main(only: str | None, show: bool):
@@ -250,7 +289,7 @@ def main(only: str | None, show: bool):
     for case in cases:
         t0 = time.monotonic()
         try:
-            result = answer(case.question, cfg=cfg, channel="cli")
+            result = answer(case.question, cfg=cfg, channel="cli", program_prior=case.program_prior)
         except Exception as e:
             table.add_row(case.id, "[red]ERR[/red]", "-", "-", f"{type(e).__name__}: {e}")
             failures += 1
