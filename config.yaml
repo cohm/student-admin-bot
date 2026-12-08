@@ -305,6 +305,7 @@ web:
   require_name: true
   auth_enabled: false
   users_file: data/web_users   # passwd-like: "user:scrypt:<salt_b64>:<hash_b64>"
+  sso_users_file: data/web_users_sso   # KTH accounts let in while KTH_OIDC_REQUIRE_WHITELIST=false; one account per line
   session_idle_minutes: 60
   performance_panel_enabled: true
   # Cap (bytes) on per-user qa_debug storage. Oldest debug rows evict on

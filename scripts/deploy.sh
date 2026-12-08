@@ -370,6 +370,11 @@ take_backup() {
     cp data/web_users "$BACKUP_DIR/web_users-$stamp"
     info "web_users -> $BACKUP_DIR/web_users-$stamp"
   fi
+
+  if [[ -f data/web_users_sso ]]; then
+    cp data/web_users_sso "$BACKUP_DIR/web_users_sso-$stamp"
+    info "web_users_sso -> $BACKUP_DIR/web_users_sso-$stamp"
+  fi
 }
 
 # ---------------------------------------------------------------------------
