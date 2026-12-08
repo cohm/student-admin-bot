@@ -21,6 +21,7 @@ data/*.sqlite
 data/*.sqlite-*
 data/*.sqlite3
 data/web_users
+data/web_users_sso
 data/course_code_pattern_audit.json
 data/url_source_map.json
 data/url_filtered_links_report.json

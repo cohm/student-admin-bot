@@ -75,6 +75,7 @@ KTH_OIDC_CLIENT_ID=your-client-id
 KTH_OIDC_CLIENT_SECRET=your-client-secret
 KTH_OIDC_REDIRECT_URI=http://localhost:8000/auth/kth/callback
 KTH_OIDC_SCOPE=openid                             # default
+KTH_OIDC_REQUIRE_WHITELIST=true                   # false: any KTH account gets in; see docs/DEPLOY.md
 WEB_SESSION_SECRET=random-hex-string               # auto-generated if unset
 ```
 

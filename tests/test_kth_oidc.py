@@ -30,6 +30,28 @@ def mock_oidc_discovery(monkeypatch):
     monkeypatch.setattr("student_bot.web.kth_oidc.fetch_oidc_metadata", mock_fetch_metadata)
 
 
+@pytest.fixture(autouse=True)
+def sso_users_path(tmp_path, monkeypatch):
+    """Keep every test from writing `data/web_users_sso` in the repo.
+
+    The callback tests run the real app on `get_config()`, so load a copy of
+    config.yaml (via CONFIG_FILE) whose only change is `web.sso_users_file`.
+    """
+    import yaml
+
+    from student_bot.config import PROJECT_ROOT, get_config
+
+    sso_dir = tmp_path / "sso"
+    raw = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
+    raw["web"]["sso_users_file"] = str(sso_dir / "web_users_sso")
+    config_file = tmp_path / "config-sso-test.yaml"
+    config_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    monkeypatch.setenv("CONFIG_FILE", str(config_file))
+    get_config.cache_clear()
+    yield sso_dir / "web_users_sso"
+    get_config.cache_clear()
+
+
 def test_sso_config_from_env(monkeypatch):
     monkeypatch.setenv("KTH_OIDC_ENABLED", "true")
     monkeypatch.setenv("KTH_OIDC_CLIENT_ID", "my-app-id")
@@ -49,6 +71,21 @@ def test_sso_config_from_env(monkeypatch):
     monkeypatch.setenv("KTH_OIDC_TOKEN_AUTH_METHOD", "client_secret_post")
     cfg2 = SSOConfig.from_env()
     assert cfg2.token_auth_method == "client_secret_post"
+
+
+def test_sso_config_require_whitelist_from_env(monkeypatch):
+    monkeypatch.delenv("KTH_OIDC_REQUIRE_WHITELIST", raising=False)
+    assert SSOConfig.from_env().require_whitelist is True
+
+    for value in ("false", "0", "off", "no", "FALSE", "false ", " false"):
+        monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", value)
+        assert SSOConfig.from_env().require_whitelist is False, value
+
+    # Fail closed: empty or unrecognised values keep the whitelist on.
+    # Values that only start like an "off" value: matching is exact, not by prefix.
+    for value in ("true", "1", "", "flase", "false;", "none", "0.0", "off!"):
+        monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", value)
+        assert SSOConfig.from_env().require_whitelist is True, value
 
 
 def test_extract_user_identity_privacy_scope():
@@ -167,6 +204,7 @@ def test_sso_callback_grants_access_and_session(monkeypatch):
     monkeypatch.setenv("KTH_OIDC_CLIENT_ID", "my-client")
     monkeypatch.setenv("WEB_AUTH_ENABLED", "true")
     monkeypatch.setenv("WEB_ACCESS_TOKEN", "secretaccess")
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
 
     from student_bot.web import auth, sso_routes
 
@@ -217,6 +255,7 @@ def test_sso_callback_rejects_unauthorized_user(monkeypatch):
     monkeypatch.setenv("KTH_OIDC_CLIENT_ID", "my-client")
     monkeypatch.setenv("WEB_AUTH_ENABLED", "true")
     monkeypatch.setenv("WEB_ACCESS_TOKEN", "secretaccess")
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
     get_config.cache_clear()
 
     from student_bot.web import auth, sso_routes
@@ -252,10 +291,50 @@ def test_sso_callback_rejects_unauthorized_user(monkeypatch):
     assert health_resp.status_code == 403
 
 
+def test_sso_callback_admits_unlisted_user_when_whitelist_off(monkeypatch):
+    """With KTH_OIDC_REQUIRE_WHITELIST=false, any SSO-authenticated account gets in."""
+    from student_bot.config import get_config
+
+    monkeypatch.setenv("KTH_OIDC_ENABLED", "true")
+    monkeypatch.setenv("KTH_OIDC_CLIENT_ID", "my-client")
+    monkeypatch.setenv("WEB_AUTH_ENABLED", "true")
+    monkeypatch.setenv("WEB_ACCESS_TOKEN", "secretaccess")
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    get_config.cache_clear()
+
+    from student_bot.web import auth, sso_routes
+
+    async def mock_exchange(code, config, expected_nonce=None):
+        return {"kthid": "u999999", "username": "unauthorized_user"}
+
+    monkeypatch.setattr(sso_routes, "exchange_code_for_identity", mock_exchange)
+    # Whitelist does NOT contain unauthorized_user
+    users = {"allowed_user": auth.UserRecord(record="dummy", is_admin=False)}
+    monkeypatch.setattr(sso_routes, "load_users_file", lambda path: users)
+    monkeypatch.setattr(auth, "load_users_file", lambda path: users)
+
+    app = create_app()
+    client = TestClient(app)
+
+    login_resp = client.get("/auth/kth/login", follow_redirects=False)
+    state = parse_qs(urlparse(login_resp.headers["location"]).query)["state"][0]
+
+    cb_resp = client.get(f"/auth/kth/callback?code=testcode&state={state}", follow_redirects=False)
+    assert cb_resp.status_code == 303
+
+    # Session is set: protected endpoint accepts it without Basic Auth or ?access=
+    health_resp = client.get("/api/health")
+    assert health_resp.status_code == 200
+
+    # The switch gives nothing to a client that has not been through SSO.
+    assert TestClient(app).get("/api/health").status_code == 403
+
+
 def test_sso_callback_allows_match_by_kthid(monkeypatch):
     """Verify that matching against web_users works when kthid is used instead of username."""
     monkeypatch.setenv("KTH_OIDC_ENABLED", "true")
     monkeypatch.setenv("KTH_OIDC_CLIENT_ID", "my-client")
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
 
     from student_bot.web import auth, sso_routes
 
@@ -280,11 +359,13 @@ def test_sso_callback_allows_match_by_kthid(monkeypatch):
     assert cb_resp.status_code == 303
 
 
-def test_require_access_enforces_whitelist_for_kth_session():
+def test_require_access_enforces_whitelist_for_kth_session(monkeypatch):
     """Verify require_access rejects kth_user if removed from web_users."""
     from unittest.mock import MagicMock, patch
     from fastapi import HTTPException
     from student_bot.web.auth import UserRecord, require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
 
     cfg = MagicMock()
     cfg.web.auth_enabled = True
@@ -311,6 +392,52 @@ def test_require_access_enforces_whitelist_for_kth_session():
         assert ctx.enabled is True
         assert ctx.user == "kth:revoked_user"
         assert ctx.is_admin is True
+
+
+def test_require_access_whitelist_off_admits_unlisted_and_keeps_admin_flag(monkeypatch):
+    """With the whitelist off, web_users only marks admins; unlisted accounts are plain users."""
+    from unittest.mock import MagicMock, patch
+
+    from fastapi import HTTPException
+
+    from student_bot.web.auth import UserRecord, require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+
+    cfg = MagicMock()
+    cfg.web.auth_enabled = True
+    cfg.web.users_file = "data/web_users"
+    cfg.absolute.return_value = Path("/nonexistent/data/web_users")
+
+    req = MagicMock()
+    req.session = {"kth_user": {"username": "someone", "kthid": "u12345"}}
+
+    users = {
+        "admin_user": UserRecord(record="dummy", is_admin=True),
+        "plain_user": UserRecord(record="dummy", is_admin=False),
+        "u777": UserRecord(record="dummy", is_admin=True),
+    }
+    with patch("student_bot.web.auth.load_users_file", return_value=users):
+        ctx = require_access(req, cfg)
+        assert ctx.user == "kth:someone"
+        assert ctx.is_admin is False
+
+        req.session = {"kth_user": {"username": "admin_user", "kthid": "u1"}}
+        assert require_access(req, cfg).is_admin is True
+
+        req.session = {"kth_user": {"username": "plain_user", "kthid": "u2"}}
+        assert require_access(req, cfg).is_admin is False
+
+        # Admin listed by kthid only (username not in the file).
+        req.session = {"kth_user": {"username": "alias_admin", "kthid": "u777"}}
+        assert require_access(req, cfg).is_admin is True
+
+        # Switching the whitelist back on revokes the same unlisted live session.
+        monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+        req.session = {"kth_user": {"username": "someone", "kthid": "u12345"}}
+        with pytest.raises(HTTPException) as exc_info:
+            require_access(req, cfg)
+        assert exc_info.value.status_code == 403
 
 
 def test_extract_user_identity_base64_encoded_attributes():
@@ -768,3 +895,695 @@ def test_exchange_code_fallback_to_access_token(monkeypatch):
 
     identity = asyncio.run(kth_oidc.exchange_code_for_identity("testcode", cfg))
     assert identity == {"kthid": "u100077", "username": "adfsuser"}
+
+
+_NO_LIST_LINE = (
+    "KTH SSO enabled. no account list is checked: web.users_file is empty, "
+    "so any KTH account that passes SSO is let in"
+)
+
+
+_SSO_NOWHERE = "nowhere (web.sso_users_file is empty)"
+
+
+@pytest.mark.parametrize(
+    ("sso", "whitelist", "users_file", "sso_file_empty", "expected"),
+    [
+        (
+            "true",
+            "true",
+            "data/web_users",
+            False,
+            "whitelist required: accounts must be listed in ",
+        ),
+        (
+            "true",
+            "false",
+            "data/web_users",
+            False,
+            "whitelist off (KTH_OIDC_REQUIRE_WHITELIST is off): "
+            "any KTH account that passes SSO is let in; accounts not in ",
+        ),
+        (
+            "true",
+            "0",
+            "data/web_users",
+            False,
+            "whitelist off (KTH_OIDC_REQUIRE_WHITELIST is off): ",
+        ),
+        ("true", "true", "", False, _NO_LIST_LINE),
+        ("true", "false", "", False, _NO_LIST_LINE),
+        ("false", "false", "data/web_users", False, None),
+        ("true", "true", "data/web_users", True, "whitelist required: "),
+        ("true", "false", "data/web_users", True, "whitelist off "),
+    ],
+    ids=[
+        "required",
+        "off",
+        "off-zero",
+        "no-users-file",
+        "no-users-file-off",
+        "sso-disabled",
+        "required-no-sso-file",
+        "off-no-sso-file",
+    ],
+)
+def test_main_logs_sso_whitelist_mode(
+    monkeypatch, caplog, sso_users_path, sso, whitelist, users_file, sso_file_empty, expected
+):
+    """The startup log states whether SSO requires the lists, and names both files."""
+    import logging
+    import os
+
+    import yaml
+
+    from student_bot.config import get_config
+    from student_bot.web import app as web_app
+
+    config_file = Path(os.environ["CONFIG_FILE"])
+    raw = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+    raw["web"]["users_file"] = users_file
+    if sso_file_empty:
+        raw["web"]["sso_users_file"] = ""
+    config_file.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    monkeypatch.setenv("KTH_OIDC_ENABLED", sso)
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", whitelist)
+    monkeypatch.setenv("WEB_AUTH_ENABLED", "false")
+    monkeypatch.setattr(web_app.uvicorn, "run", lambda *a, **k: None)
+    # main() adds filters to this logger; keep them from piling up across tests.
+    monkeypatch.setattr(logging.getLogger("uvicorn.access"), "filters", [])
+    get_config.cache_clear()
+    try:
+        with caplog.at_level(logging.INFO, logger=web_app.log.name):
+            web_app.main.callback(host=None, port=None, reload=False)
+    finally:
+        get_config.cache_clear()
+
+    sso_lines = [r.getMessage() for r in caplog.records if "KTH SSO" in r.getMessage()]
+    if expected is None:
+        assert sso_lines == []
+    elif not users_file:
+        assert sso_lines == [expected]
+    else:
+        sso_target = _SSO_NOWHERE if sso_file_empty else str(sso_users_path)
+        assert len(sso_lines) == 1 and expected in sso_lines[0]
+        assert sso_lines[0].endswith(sso_target)
+        users_file = get_config().absolute(Path(get_config().web.users_file))
+        if whitelist == "true":
+            assert f"{users_file} or {sso_target}" in sso_lines[0]
+        else:
+            assert f"accounts not in {users_file} are recorded in {sso_target}" in sso_lines[0]
+
+
+# --- data/web_users_sso: accounts let in while the whitelist is off ---
+
+
+def _sso_login(monkeypatch, identity, users):
+    """Run login + callback on a fresh app/client; returns (client, callback response)."""
+    from student_bot.config import get_config
+    from student_bot.web import auth, sso_routes
+
+    monkeypatch.setenv("KTH_OIDC_ENABLED", "true")
+    monkeypatch.setenv("KTH_OIDC_CLIENT_ID", "my-client")
+    monkeypatch.setenv("WEB_AUTH_ENABLED", "true")
+    monkeypatch.setenv("WEB_ACCESS_TOKEN", "secretaccess")
+    get_config.cache_clear()
+
+    async def mock_exchange(code, config, expected_nonce=None):
+        return dict(identity)
+
+    monkeypatch.setattr(sso_routes, "exchange_code_for_identity", mock_exchange)
+    monkeypatch.setattr(sso_routes, "load_users_file", lambda path: users)
+    monkeypatch.setattr(auth, "load_users_file", lambda path: users)
+
+    client = TestClient(create_app())
+    login_resp = client.get("/auth/kth/login", follow_redirects=False)
+    state = parse_qs(urlparse(login_resp.headers["location"]).query)["state"][0]
+    cb_resp = client.get(f"/auth/kth/callback?code=testcode&state={state}", follow_redirects=False)
+    return client, cb_resp
+
+
+def _kth_request(username, kthid):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(session={"kth_user": {"username": username, "kthid": kthid}})
+
+
+def _web_cfg(sso_users_file):
+    from student_bot.config import get_config
+
+    cfg = get_config().model_copy(deep=True)
+    cfg.web.auth_enabled = True
+    cfg.web.sso_users_file = str(sso_users_file)
+    return cfg
+
+
+def test_whitelist_off_records_unlisted_account_once(monkeypatch, sso_users_path):
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    identity = {"kthid": "u1newbie", "username": "newstudent"}
+
+    client, cb_resp = _sso_login(monkeypatch, identity, {})
+    assert cb_resp.status_code == 303
+    assert client.get("/api/health").status_code == 200
+    assert sso_users_path.read_text(encoding="utf-8") == "u1newbie # newstudent\n"
+
+    _, cb_resp = _sso_login(monkeypatch, identity, {})
+    assert cb_resp.status_code == 303
+    assert sso_users_path.read_text(encoding="utf-8") == "u1newbie # newstudent\n"
+
+
+def test_whitelist_off_records_username_when_no_kthid(monkeypatch, sso_users_path):
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "", "username": "nameonly"}, {})
+    assert cb_resp.status_code == 303
+    assert sso_users_path.read_text(encoding="utf-8") == "nameonly\n"
+
+
+def test_whitelist_off_does_not_record_web_users_account(monkeypatch, sso_users_path):
+    from student_bot.web.auth import UserRecord
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    users = {
+        "listed_user": UserRecord(record="dummy", is_admin=False),
+        "u1listed": UserRecord(record="dummy", is_admin=False),
+    }
+    for identity in (
+        {"kthid": "u1other", "username": "listed_user"},  # listed by username
+        {"kthid": "u1listed", "username": "alias"},  # listed by kthid
+    ):
+        _, cb_resp = _sso_login(monkeypatch, identity, users)
+        assert cb_resp.status_code == 303
+    assert not sso_users_path.exists()
+
+
+def test_recorded_account_keeps_access_when_whitelist_back_on(monkeypatch, sso_users_path):
+    from fastapi import HTTPException
+
+    from student_bot.config import get_config
+    from student_bot.web.auth import require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "u1rec", "username": "recorded"}, {})
+    assert cb_resp.status_code == 303
+    assert sso_users_path.read_text(encoding="utf-8") == "u1rec # recorded\n"
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    client, cb_resp = _sso_login(monkeypatch, {"kthid": "u1rec", "username": "recorded"}, {})
+    assert cb_resp.status_code == 303
+    assert client.get("/api/health").status_code == 200
+    ctx = require_access(_kth_request("recorded", "u1rec"), get_config())
+    assert ctx.user == "kth:recorded"
+    assert ctx.is_admin is False
+
+    # An account in neither file: same 403 as before, and nothing is written.
+    client, cb_resp = _sso_login(monkeypatch, {"kthid": "u1stranger", "username": "stranger"}, {})
+    assert cb_resp.status_code == 403
+    assert "Åtkomst nekad" in cb_resp.text and "stranger" in cb_resp.text
+    assert client.get("/api/health").status_code == 403
+    with pytest.raises(HTTPException) as exc_info:
+        require_access(_kth_request("stranger", "u1stranger"), get_config())
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.detail == (
+        "Åtkomst nekad: KTH-kontot 'stranger' finns inte i listan över tillåtna användare."
+    )
+    assert sso_users_path.read_text(encoding="utf-8") == "u1rec # recorded\n"
+
+
+def test_sso_users_file_never_grants_admin_or_basic_login(monkeypatch, tmp_path):
+    import base64 as b64
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from student_bot.web.auth import basic_auth, hash_password, require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    monkeypatch.setenv("WEB_ACCESS_TOKEN", "tok")
+    record = hash_password("pw")
+    line = f"someone:{record}:admin"
+    sso_file = tmp_path / "web_users_sso"
+    sso_file.write_text(line + "\n", encoding="utf-8")
+    (tmp_path / "web_users").write_text("", encoding="utf-8")
+    cfg = _web_cfg(sso_file)
+    cfg.web.users_file = str(tmp_path / "web_users")
+
+    # Only the exact line text matches, never the part before the first colon.
+    with pytest.raises(HTTPException) as exc_info:
+        require_access(_kth_request("someone", "u1someone"), cfg)
+    assert exc_info.value.status_code == 403
+    ctx = require_access(_kth_request(line, ""), cfg)
+    assert ctx.is_admin is False
+
+    auth_header = "Basic " + b64.b64encode(b"someone:pw").decode()
+    request = SimpleNamespace(headers={"Authorization": auth_header})
+    assert basic_auth(request, cfg) is None
+
+
+def test_removing_line_revokes_account(monkeypatch, tmp_path):
+    from fastapi import HTTPException
+
+    from student_bot.web.auth import require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    monkeypatch.setattr("student_bot.web.auth.load_users_file", lambda path: {})
+    sso_file = tmp_path / "web_users_sso"
+    sso_file.write_text("alpha\nbeta\n", encoding="utf-8")
+    cfg = _web_cfg(sso_file)
+
+    assert require_access(_kth_request("alpha", "u1alpha"), cfg).user == "kth:alpha"
+    sso_file.write_text("beta\n", encoding="utf-8")
+    with pytest.raises(HTTPException) as exc_info:
+        require_access(_kth_request("alpha", "u1alpha"), cfg)
+    assert exc_info.value.status_code == 403
+    # Matching by kthid works the same way.
+    sso_file.write_text("u1alpha\n", encoding="utf-8")
+    assert require_access(_kth_request("alpha", "u1alpha"), cfg).user == "kth:alpha"
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "bad:name",
+        "bad\nname",
+        "#comment",
+        "has space",
+        "a" * 65,
+        "",
+        "abc\n",
+        "åsa",
+        "u１２３",
+    ],
+)
+def test_invalid_names_are_not_recorded(monkeypatch, sso_users_path, bad_name):
+    from student_bot.config import get_config
+    from student_bot.web.auth import enrol_sso_user
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    client, cb_resp = _sso_login(monkeypatch, {"kthid": "", "username": bad_name}, {})
+    assert cb_resp.status_code == 303
+    assert client.get("/api/health").status_code == 200
+    enrol_sso_user(get_config(), kthid=bad_name, username=bad_name)
+    assert not sso_users_path.exists()
+
+    # The 64-character boundary is still accepted.
+    enrol_sso_user(get_config(), kthid="a" * 64, username=None)
+    assert sso_users_path.read_text(encoding="utf-8") == "a" * 64 + "\n"
+
+
+def test_enrol_starts_new_line_after_file_without_trailing_newline(monkeypatch, tmp_path):
+    from student_bot.web.auth import enrol_sso_user, load_sso_users_file
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    sso_file = tmp_path / "web_users_sso"
+    sso_file.write_text("alpha", encoding="utf-8")
+    enrol_sso_user(_web_cfg(sso_file), kthid=None, username="beta")
+    assert sso_file.read_text(encoding="utf-8") == "alpha\nbeta\n"
+    assert load_sso_users_file(sso_file) == {"alpha", "beta"}
+
+
+def test_unwritable_sso_users_file_does_not_block_login(monkeypatch, caplog, sso_users_path):
+    import logging
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    sso_users_path.parent.write_text("a regular file, not a directory", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="student_bot.web.auth"):
+        client, cb_resp = _sso_login(
+            monkeypatch, {"kthid": "u1zz", "username": "unwritable_student"}, {}
+        )
+    assert cb_resp.status_code == 303
+    assert client.get("/api/health").status_code == 200
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "could not record a KTH SSO account" in warnings[0].getMessage()
+    assert "unwritable_student" not in warnings[0].getMessage()
+    assert "u1zz" not in warnings[0].getMessage()
+
+
+def test_load_sso_users_file_ignores_comments_and_blank_lines(tmp_path):
+    from student_bot.web.auth import load_sso_users_file
+
+    sso_file = tmp_path / "web_users_sso"
+    assert load_sso_users_file(sso_file) == set()
+    sso_file.write_text("# header\n\n  alpha  \n#beta\n\tgamma\n   \n", encoding="utf-8")
+    assert load_sso_users_file(sso_file) == {"alpha", "gamma"}
+
+
+def test_empty_sso_users_file_disables_recording_and_matching(monkeypatch, caplog, tmp_path):
+    import logging
+
+    from fastapi import HTTPException
+
+    from student_bot.web import auth
+    from student_bot.web.auth import enrol_sso_user, is_sso_enrolled, require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    monkeypatch.setattr(auth, "load_users_file", lambda path: {})
+    read_paths = []
+    monkeypatch.setattr(auth, "load_sso_users_file", lambda path: read_paths.append(path) or set())
+    cfg = _web_cfg("")
+
+    with caplog.at_level(logging.WARNING, logger="student_bot.web.auth"):
+        enrol_sso_user(cfg, kthid="u1beta", username="beta")
+    assert caplog.records == []
+    assert is_sso_enrolled(cfg, "beta", "u1beta") is False
+    with pytest.raises(HTTPException):
+        require_access(_kth_request("beta", "u1beta"), cfg)
+    assert read_paths == []
+
+
+def test_sso_session_without_identity_does_not_match_fallback_name(monkeypatch, tmp_path):
+    from fastapi import HTTPException
+
+    from student_bot.web.auth import require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    monkeypatch.setattr("student_bot.web.auth.load_users_file", lambda path: {})
+    sso_file = tmp_path / "web_users_sso"
+    sso_file.write_text("sso_user\n", encoding="utf-8")
+    with pytest.raises(HTTPException):
+        require_access(_kth_request("", ""), _web_cfg(sso_file))
+
+
+def test_concurrent_enrolment_writes_each_name_once(tmp_path):
+    import threading
+
+    from student_bot.web.auth import enrol_sso_user
+
+    sso_file = tmp_path / "nested" / "web_users_sso"
+    cfg = _web_cfg(sso_file)
+    names = [f"shared{i % 3}" for i in range(30)] + [f"own{i}" for i in range(30)]
+    barrier = threading.Barrier(len(names))
+
+    def worker(name):
+        barrier.wait()
+        enrol_sso_user(cfg, kthid=name, username=None)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    lines = sso_file.read_text(encoding="utf-8").splitlines()
+    assert sorted(lines) == sorted(set(names))
+
+
+@pytest.mark.parametrize("other", ["bobby", "bo", "Bob", "BOB"])
+def test_sso_file_match_is_exact_and_case_sensitive(monkeypatch, sso_users_path, other):
+    from fastapi import HTTPException
+
+    from student_bot.config import get_config
+    from student_bot.web.auth import require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    sso_users_path.parent.mkdir(parents=True)
+    sso_users_path.write_text("bob\n", encoding="utf-8")
+
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "u1bob", "username": "bob"}, {})
+    assert cb_resp.status_code == 303
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "u1other", "username": other}, {})
+    assert cb_resp.status_code == 403
+    with pytest.raises(HTTPException) as exc_info:
+        require_access(_kth_request(other, "u1other"), get_config())
+    assert exc_info.value.status_code == 403
+
+
+def test_callback_matches_kthid_in_sso_file(monkeypatch, sso_users_path):
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    sso_users_path.parent.mkdir(parents=True)
+    sso_users_path.write_text("u1kthsso\n", encoding="utf-8")
+
+    client, cb_resp = _sso_login(monkeypatch, {"kthid": "u1kthsso", "username": "notlisted"}, {})
+    assert cb_resp.status_code == 303
+    assert client.get("/api/health").status_code == 200
+    # Nothing is written while the list is required.
+    assert sso_users_path.read_bytes() == b"u1kthsso\n"
+
+
+def test_non_utf8_sso_file_still_works(monkeypatch, sso_users_path):
+    from fastapi import HTTPException
+
+    from student_bot.config import get_config
+    from student_bot.web.auth import is_sso_enrolled, require_access
+
+    sso_users_path.parent.mkdir(parents=True)
+    sso_users_path.write_bytes(b"# tillf\xe4lligt\nbob\n")
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "u1new", "username": "newcomer"}, {})
+    assert cb_resp.status_code == 303
+    assert sso_users_path.read_bytes() == b"# tillf\xe4lligt\nbob\nu1new # newcomer\n"
+    assert is_sso_enrolled(get_config(), "bob") is True
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    client, cb_resp = _sso_login(monkeypatch, {"kthid": "u1bob", "username": "bob"}, {})
+    assert cb_resp.status_code == 303
+    assert client.get("/api/health").status_code == 200
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "u1stranger", "username": "stranger"}, {})
+    assert cb_resp.status_code == 403
+    with pytest.raises(HTTPException) as exc_info:
+        require_access(_kth_request("stranger", "u1stranger"), get_config())
+    assert exc_info.value.status_code == 403
+
+
+def test_sso_file_with_utf8_bom_matches_first_name(monkeypatch, tmp_path):
+    from student_bot.web.auth import enrol_sso_user, load_sso_users_file, require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    monkeypatch.setattr("student_bot.web.auth.load_users_file", lambda path: {})
+    sso_file = tmp_path / "web_users_sso"
+    sso_file.write_bytes(b"\xef\xbb\xbfalpha\nbeta\n")
+    cfg = _web_cfg(sso_file)
+
+    assert load_sso_users_file(sso_file) == {"alpha", "beta"}
+    assert require_access(_kth_request("alpha", "u1alpha"), cfg).user == "kth:alpha"
+    enrol_sso_user(cfg, kthid="alpha", username=None)
+    assert sso_file.read_bytes() == b"\xef\xbb\xbfalpha\nbeta\n"
+
+
+def test_directory_in_place_of_sso_file_gives_403(monkeypatch, caplog, sso_users_path):
+    import logging
+
+    from fastapi import HTTPException
+
+    from student_bot.config import get_config
+    from student_bot.web.auth import require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    sso_users_path.mkdir(parents=True)
+
+    with caplog.at_level(logging.WARNING, logger="student_bot.web.auth"):
+        _, cb_resp = _sso_login(monkeypatch, {"kthid": "u1dir", "username": "dir_student"}, {})
+        assert cb_resp.status_code == 403
+        with pytest.raises(HTTPException) as exc_info:
+            require_access(_kth_request("dir_student", "u1dir"), get_config())
+        assert exc_info.value.status_code == 403
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings and all("could not read the KTH SSO account list" in w for w in warnings)
+    assert not any("dir_student" in w or "u1dir" in w for w in warnings)
+
+
+def test_username_recorded_when_kthid_is_unrecordable(monkeypatch, sso_users_path):
+    from student_bot.config import get_config
+    from student_bot.web.auth import require_access
+
+    identity = {"kthid": "bad:kthid", "username": "abc123"}
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    _, cb_resp = _sso_login(monkeypatch, identity, {})
+    assert cb_resp.status_code == 303
+    assert sso_users_path.read_text(encoding="utf-8") == "abc123\n"
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    client, cb_resp = _sso_login(monkeypatch, identity, {})
+    assert cb_resp.status_code == 303
+    assert client.get("/api/health").status_code == 200
+    assert require_access(_kth_request("abc123", "bad:kthid"), get_config()).is_admin is False
+
+
+def test_unrecordable_account_is_let_in_and_warned_once(monkeypatch, caplog, sso_users_path):
+    import logging
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    with caplog.at_level(logging.WARNING, logger="student_bot.web.auth"):
+        _, cb_resp = _sso_login(monkeypatch, {"kthid": "bad kthid", "username": "bad:name"}, {})
+    assert cb_resp.status_code == 303
+    assert not sso_users_path.exists()
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "let in but could not be recorded" in warnings[0]
+    assert "bad:name" not in warnings[0] and "bad kthid" not in warnings[0]
+
+
+def test_sso_file_bare_name_never_grants_basic_login(monkeypatch, tmp_path):
+    import base64 as b64
+    from types import SimpleNamespace
+
+    from student_bot.web.auth import basic_auth
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    monkeypatch.setenv("WEB_ACCESS_TOKEN", "tok")
+    sso_file = tmp_path / "web_users_sso"
+    sso_file.write_text("bobby\n", encoding="utf-8")
+    (tmp_path / "web_users").write_text("", encoding="utf-8")
+    cfg = _web_cfg(sso_file)
+    cfg.web.users_file = str(tmp_path / "web_users")
+
+    for password in ("", "pw", "bobby"):
+        auth_header = "Basic " + b64.b64encode(f"bobby:{password}".encode()).decode()
+        request = SimpleNamespace(headers={"Authorization": auth_header})
+        assert basic_auth(request, cfg) is None, password
+
+
+def test_damaged_byte_inside_name_matches_nobody(monkeypatch, sso_users_path):
+    from fastapi import HTTPException
+
+    from student_bot.config import get_config
+    from student_bot.web.auth import require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    sso_users_path.parent.mkdir(parents=True)
+    sso_users_path.write_bytes(b"b\xffob\n")
+
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "u1bob", "username": "bob"}, {})
+    assert cb_resp.status_code == 403
+    with pytest.raises(HTTPException) as exc_info:
+        require_access(_kth_request("bob", "u1bob"), get_config())
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize("name", ["alice", "bob"])
+def test_only_newline_separates_names(monkeypatch, sso_users_path, name):
+    from fastapi import HTTPException
+
+    from student_bot.config import get_config
+    from student_bot.web.auth import require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    sso_users_path.parent.mkdir(parents=True)
+    # A form feed (also \v, U+2028 ...) inside a line does not start a new name.
+    sso_users_path.write_bytes(b"alice\x0cbob\n")
+
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": f"u1{name}", "username": name}, {})
+    assert cb_resp.status_code == 403
+    with pytest.raises(HTTPException) as exc_info:
+        require_access(_kth_request(name, f"u1{name}"), get_config())
+    assert exc_info.value.status_code == 403
+
+
+def test_name_punctuation_is_recorded_unchanged(monkeypatch, sso_users_path):
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "", "username": "a.b_c-d"}, {})
+    assert cb_resp.status_code == 303
+    assert sso_users_path.read_text(encoding="utf-8") == "a.b_c-d\n"
+
+
+@pytest.mark.parametrize("recorded", ["u1abc9zz", "bobby"], ids=["kthid", "username"])
+def test_account_recorded_under_either_name_is_not_added_again(
+    monkeypatch, sso_users_path, recorded
+):
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    sso_users_path.parent.mkdir(parents=True)
+    sso_users_path.write_text(f"{recorded}\n", encoding="utf-8")
+
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "u1abc9zz", "username": "bobby"}, {})
+    assert cb_resp.status_code == 303
+    assert sso_users_path.read_text(encoding="utf-8") == f"{recorded}\n"
+
+
+def test_kthid_is_recorded_because_base64_guess_can_alter_a_username(monkeypatch, sso_users_path):
+    """The base64 guess turns the username `amhh` into `jha`; a `u1...` kthid never changes."""
+    from fastapi import HTTPException
+
+    from student_bot.config import get_config
+    from student_bot.web.auth import require_access
+    from student_bot.web.kth_oidc import extract_user_identity
+
+    first = extract_user_identity({"username": "amhh", "kthid": "u1bbbbbb"})
+    assert first == {"kthid": "u1bbbbbb", "username": "jha"}
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    _, cb_resp = _sso_login(monkeypatch, first, {})
+    assert cb_resp.status_code == 303
+    # The kthid is matched; `jha` is only a note.
+    assert sso_users_path.read_text(encoding="utf-8") == "u1bbbbbb # jha\n"
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    other = extract_user_identity({"username": "jha", "kthid": "u1aaaaaa"})
+    assert other == {"kthid": "u1aaaaaa", "username": "jha"}
+    _, cb_resp = _sso_login(monkeypatch, other, {})
+    assert cb_resp.status_code == 403
+    with pytest.raises(HTTPException) as exc_info:
+        require_access(_kth_request("jha", "u1aaaaaa"), get_config())
+    assert exc_info.value.status_code == 403
+    client, cb_resp = _sso_login(monkeypatch, first, {})
+    assert cb_resp.status_code == 303
+    assert client.get("/api/health").status_code == 200
+
+
+def test_kthid_alone_when_username_is_unrecordable(monkeypatch, sso_users_path):
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "u1abc123", "username": "bad # name"}, {})
+    assert cb_resp.status_code == 303
+    assert sso_users_path.read_text(encoding="utf-8") == "u1abc123\n"
+
+
+@pytest.mark.parametrize(
+    ("content", "admitted", "refused"),
+    [
+        ("bob # the new TA\n", ["bob"], ["the", "TA", "the new TA", "bob # the new TA"]),
+        ("# bob\n", [], ["bob"]),
+        ("bob junk\n", [], ["bob", "junk"]),
+        ("bob # a # b\n", ["bob"], ["a", "b", "bob # a", "a # b"]),
+    ],
+    ids=["note", "comment", "two-words", "two-hashes"],
+)
+def test_hand_written_lines_match_only_text_before_hash(
+    monkeypatch, tmp_path, content, admitted, refused
+):
+    from fastapi import HTTPException
+
+    from student_bot.web.auth import require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    monkeypatch.setattr("student_bot.web.auth.load_users_file", lambda path: {})
+    sso_file = tmp_path / "web_users_sso"
+    sso_file.write_text(content, encoding="utf-8")
+    cfg = _web_cfg(sso_file)
+
+    for name in admitted:
+        assert require_access(_kth_request(name, ""), cfg).user == f"kth:{name}"
+    for name in refused:
+        with pytest.raises(HTTPException) as exc_info:
+            require_access(_kth_request(name, ""), cfg)
+        assert exc_info.value.status_code == 403, name
+
+
+def test_line_with_two_hashes_is_cut_at_the_first(monkeypatch, sso_users_path):
+    """`u1abc123 # note # bob` lists only u1abc123; `bob` after the second # is note text."""
+    from fastapi import HTTPException
+
+    from student_bot.config import get_config
+    from student_bot.web.auth import require_access
+
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "true")
+    sso_users_path.parent.mkdir(parents=True)
+    sso_users_path.write_text("u1abc123 # note # bob\n", encoding="utf-8")
+
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "u1zzzzzz", "username": "bob"}, {})
+    assert cb_resp.status_code == 403
+    with pytest.raises(HTTPException) as exc_info:
+        require_access(_kth_request("bob", "u1zzzzzz"), get_config())
+    assert exc_info.value.status_code == 403
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "u1abc123", "username": "other"}, {})
+    assert cb_resp.status_code == 303
+
+
+def test_username_in_a_note_is_not_already_recorded(monkeypatch, sso_users_path):
+    monkeypatch.setenv("KTH_OIDC_REQUIRE_WHITELIST", "false")
+    sso_users_path.parent.mkdir(parents=True)
+    sso_users_path.write_text("u1abc9zz # bobby\n", encoding="utf-8")
+
+    _, cb_resp = _sso_login(monkeypatch, {"kthid": "", "username": "bobby"}, {})
+    assert cb_resp.status_code == 303
+    assert sso_users_path.read_text(encoding="utf-8") == "u1abc9zz # bobby\nbobby\n"

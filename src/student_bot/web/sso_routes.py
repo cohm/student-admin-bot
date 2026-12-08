@@ -19,7 +19,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from student_bot.config import get_config
-from student_bot.web.auth import load_users_file
+from student_bot.web.auth import enrol_sso_user, is_sso_enrolled, load_users_file
 from student_bot.web.kth_oidc import (
     build_authorization_url,
     exchange_code_for_identity,
@@ -159,8 +159,13 @@ async def kth_sso_callback(
     if cfg.web.users_file:
         users_path = cfg.absolute(Path(cfg.web.users_file))
         users = load_users_file(users_path)
-        is_allowed = bool((username and username in users) or (kthid and kthid in users))
-        if not is_allowed:
+        is_listed = bool((username and username in users) or (kthid and kthid in users))
+        if not config.require_whitelist:
+            # Whitelist off: let in, and remember the account in web.sso_users_file
+            # so it keeps access when the whitelist is required again.
+            if not is_listed:
+                enrol_sso_user(cfg, kthid=kthid, username=username)
+        elif not is_listed and not is_sso_enrolled(cfg, username, kthid):
             request.session.pop("kth_user", None)
             request.session.pop("granted_at", None)
             account_display = username or kthid or "okänd användare"

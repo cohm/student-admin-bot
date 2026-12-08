@@ -17,8 +17,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import os
+import re
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +30,9 @@ from typing import NamedTuple
 from fastapi import HTTPException, Request, status
 
 from student_bot.config import Config
+from student_bot.web.sso_config import SSOConfig
 
+log = logging.getLogger(__name__)
 
 SCRYPT_N = 2**14
 SCRYPT_R = 8
@@ -124,6 +129,102 @@ def load_users_file(path: Path) -> dict[str, UserRecord]:
     return users
 
 
+# --- KTH accounts recorded while the whitelist is off (`data/web_users_sso`) ---
+
+# Only names that cannot carry a newline, comment marker or separator are written.
+_SSO_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+# The web app runs as one uvicorn process, so a thread lock serialises the appends.
+_SSO_USERS_LOCK = threading.Lock()
+
+
+def _sso_users_path(cfg: Config) -> Path | None:
+    if not cfg.web.sso_users_file:
+        return None
+    return cfg.absolute(Path(cfg.web.sso_users_file))
+
+
+def _parse_sso_users(text: str) -> set[str]:
+    names = set()
+    # Split on "\n" only (splitlines() would also split on \f, \v, U+2028 etc.);
+    # read_text() has already turned CRLF and a bare CR into "\n".
+    for line in text.split("\n"):
+        # Text from the first # on is a comment or note (`<kthid> # <username>`).
+        name = line.split("#", 1)[0].strip()
+        if name:
+            names.add(name)
+    return names
+
+
+def load_sso_users_file(path: Path) -> set[str]:
+    """One account per line; text from the first # on and blank lines are ignored.
+
+    The names only ever grant plain access: no password, no admin flag.
+    """
+    if not path.exists():
+        return set()
+    # A damaged (non-UTF-8) line then matches nobody instead of failing the request.
+    return _parse_sso_users(path.read_text(encoding="utf-8-sig", errors="replace"))
+
+
+def is_sso_enrolled(cfg: Config, *names: str | None) -> bool:
+    """True if any non-empty candidate (username, kthid) is in `web.sso_users_file`.
+
+    Read on every call, so removing a line revokes the account on its next request.
+    An unreadable file counts as empty (logged, without the names).
+    """
+    path = _sso_users_path(cfg)
+    if path is None:
+        return False
+    try:
+        enrolled = load_sso_users_file(path)
+    except OSError as exc:
+        log.warning("could not read the KTH SSO account list %s: %s", path, exc)
+        return False
+    return any(name and name in enrolled for name in names)
+
+
+def enrol_sso_user(cfg: Config, *, kthid: str | None, username: str | None) -> None:
+    """Append one line for the account to `web.sso_users_file`: `<kthid> # <username>`.
+
+    Only the kthid is matched; the username after # is a note for the reader. The base64
+    guess in kth_oidc.py can turn one username into another's, but never a `u1...` id.
+    Without a recordable kthid the line is the username alone; a username that is not
+    recordable is left out. Recordable means [A-Za-z0-9._-]{1,64}; with neither id
+    recordable, nothing is written. Nothing is written if either id already matches a line.
+    Failures are logged (without the names) and never raised: they must not block a login.
+    """
+    path = _sso_users_path(cfg)
+    if path is None:
+        return
+    kthid_ok = bool(kthid and _SSO_NAME_RE.fullmatch(kthid))
+    username_ok = bool(username and _SSO_NAME_RE.fullmatch(username))
+    if kthid_ok:
+        line = f"{kthid} # {username}" if username_ok else kthid
+    elif username_ok:
+        line = username
+    else:
+        log.warning(
+            "a KTH SSO account was let in but could not be recorded in %s "
+            "(no recordable name); it loses access when the list is required again",
+            path,
+        )
+        return
+    with _SSO_USERS_LOCK:
+        try:
+            text = path.read_text(encoding="utf-8-sig", errors="replace") if path.exists() else ""
+            # Either id already matched means the account is recorded: one line each.
+            recorded = _parse_sso_users(text)
+            if any(n and n in recorded for n in (kthid, username)):
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # A hand-edited file may lack the final newline; never merge two lines.
+            prefix = "\n" if text and not text.endswith("\n") else ""
+            with path.open("a", encoding="utf-8") as f:
+                f.write(f"{prefix}{line}\n")
+        except OSError as exc:
+            log.warning("could not record a KTH SSO account in %s: %s", path, exc)
+
+
 # --- request gates ---
 
 
@@ -215,12 +316,16 @@ def require_access(request: Request, cfg: Config) -> AuthContext:
             users_path = cfg.absolute(Path(cfg.web.users_file))
             users = load_users_file(users_path)
             info = users.get(kth_name) or users.get(kth_user.get("kthid", ""))
-            if not info:
+            if (
+                not info
+                and SSOConfig.from_env().require_whitelist
+                and not is_sso_enrolled(cfg, kth_user.get("username"), kth_user.get("kthid"))
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=f"Åtkomst nekad: KTH-kontot '{kth_name}' finns inte i listan över tillåtna användare.",
                 )
-            is_admin = info.is_admin
+            is_admin = info.is_admin if info else False
         return AuthContext(True, user_id_str, True, request.session.get("name"), is_admin)
 
     if not cfg.web.auth_enabled:
@@ -249,6 +354,9 @@ __all__ = [
     "hash_password",
     "verify_password",
     "load_users_file",
+    "load_sso_users_file",
+    "is_sso_enrolled",
+    "enrol_sso_user",
     "list_usernames",
     "check_token_grant",
     "basic_auth",

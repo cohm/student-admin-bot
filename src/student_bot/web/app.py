@@ -1782,6 +1782,33 @@ def main(host: str | None, port: int | None, reload: bool):
                 bind_host,
             )
 
+    from student_bot.web.sso_config import SSOConfig
+
+    sso_cfg = SSOConfig.from_env()
+    sso_users = (
+        cfg.absolute(Path(cfg.web.sso_users_file))
+        if cfg.web.sso_users_file
+        else "nowhere (web.sso_users_file is empty)"
+    )
+    if sso_cfg.enabled and not cfg.web.users_file:
+        log.info(
+            "KTH SSO enabled. no account list is checked: web.users_file is empty, "
+            "so any KTH account that passes SSO is let in"
+        )
+    elif sso_cfg.enabled and sso_cfg.require_whitelist:
+        log.info(
+            "KTH SSO enabled. whitelist required: accounts must be listed in %s or %s",
+            cfg.absolute(Path(cfg.web.users_file)),
+            sso_users,
+        )
+    elif sso_cfg.enabled:
+        log.info(
+            "KTH SSO enabled. whitelist off (KTH_OIDC_REQUIRE_WHITELIST is off): "
+            "any KTH account that passes SSO is let in; accounts not in %s are recorded in %s",
+            cfg.absolute(Path(cfg.web.users_file)),
+            sso_users,
+        )
+
     uvicorn.run(
         "student_bot.web.app:create_app",
         host=bind_host,

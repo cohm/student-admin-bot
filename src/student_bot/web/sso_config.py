@@ -22,11 +22,15 @@ class SSOConfig:
     redirect_uri: str = "http://localhost:8000/auth/kth/callback"
     scope: str = "openid"
     token_auth_method: str = "client_secret_basic"
+    require_whitelist: bool = True
 
     @classmethod
     def from_env(cls) -> SSOConfig:
         enabled_raw = os.environ.get("KTH_OIDC_ENABLED", "false").lower()
         enabled = enabled_raw in ("1", "true", "yes", "on")
+        # Fail closed: only an explicit "off" value disables the whitelist.
+        whitelist_raw = os.environ.get("KTH_OIDC_REQUIRE_WHITELIST", "true").strip().lower()
+        require_whitelist = whitelist_raw not in ("0", "false", "no", "off")
         return cls(
             enabled=enabled,
             issuer=os.environ.get("KTH_OIDC_ISSUER", "https://login.ug.kth.se/adfs").rstrip("/"),
@@ -37,4 +41,5 @@ class SSOConfig:
             ),
             scope=os.environ.get("KTH_OIDC_SCOPE", "openid"),
             token_auth_method=os.environ.get("KTH_OIDC_TOKEN_AUTH_METHOD", "client_secret_basic"),
+            require_whitelist=require_whitelist,
         )

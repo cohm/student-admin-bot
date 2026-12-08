@@ -30,8 +30,20 @@ https://chatbot.particle.kth.se/   --proxy-->   http://127.0.0.1:8000/   (Docker
   `?access=<WEB_ACCESS_TOKEN>` sets the session cookie, then HTTP Basic from
   `data/web_users` (`student-bot-mkuser <name>`). With KTH SSO enabled, `/`
   redirects to ADFS instead and the account must also appear in
-  `data/web_users`. A bare `/` returning **403** is the gate working, not an
-  outage.
+  `data/web_users`. `KTH_OIDC_REQUIRE_WHITELIST=false` in `.env` lets in any
+  account that passes SSO without being listed; `data/web_users` still marks
+  who is admin. Accounts let in that way are recorded in `data/web_users_sso`
+  (clear text, one line per account: `<kthid> # <username>`, or just one of
+  the two when the other is missing or not usable). Only the part before `#` is
+  matched; the username is a note for the reader, the name as the bot
+  received it. Recorded accounts keep access when the switch is true again;
+  removing an account's line revokes it while the switch is true (while it
+  is false, the account's next login adds the line again).
+  Edit the file only while the switch is true or with the web container
+  stopped: while it is false the web process appends to it, and an editor
+  can overwrite a line added in between. Apply with
+  `docker compose up -d web`. A bare `/` returning **403** is the gate
+  working, not an outage.
 
 ### nginx must run as root, and survive reboot
 
@@ -228,7 +240,7 @@ the corresponding mistake has already been made here:
 | always `docker compose build` | `up -d` silently re-running the **old** image — the Dockerfile bakes `src/` and `uv sync --frozen`, so containers come up healthy on stale code |
 | chromadb **major** gate | `data/chroma` being migrated in place before you have a snapshot. Needs `--allow-chroma-migration`, and refuses to combine that with `--skip-backup` |
 | `.env.example` key diff | a new feature shipping dark because its env keys were never added to `.env` (exactly how `KTH_OIDC_*` arrived). Key **names** only — values are never read or logged |
-| SSO whitelist check | `KTH_OIDC_ENABLED=true` with an empty `data/web_users`, which 403s every KTH account |
+| SSO whitelist check | `KTH_OIDC_ENABLED=true` with an empty `data/web_users`, which 403s every KTH account that is not in `data/web_users_sso` while `KTH_OIDC_REQUIRE_WHITELIST` is true (the default). The check does not read that switch, so it also stops a deploy when the list is off and the file is empty |
 | health check | leaving a broken build running unnoticed |
 
 The health check treats **401/403 as healthy**: `/api/health` calls
