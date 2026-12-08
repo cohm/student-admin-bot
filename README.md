@@ -505,7 +505,8 @@ suggestions never enter the public repo. Only `dictionary.json` is shared.
 **Open-repo security**: PR review is the gate. The bot doesn't load code
 from JSON, only string substitutions, so a poisoned entry can mislead
 retrieval but cannot escalate. `.env`, `data/` (including
-`data/dictionary_proposals.json` and `data/web_users`) are all in
+`data/dictionary_proposals.json`, `data/web_users` and
+`data/web_users_sso`) are all in
 `.gitignore`; secrets stay out.
 
 ---

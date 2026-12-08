@@ -20,7 +20,7 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./config.yaml:/app/config.yaml:ro
-      # ./data holds dictionary.json, dictionary_proposals.json, logs.sqlite, chroma/, web_users.
+      # ./data holds dictionary.json, dictionary_proposals.json, logs.sqlite, chroma/, web_users, web_users_sso.
       # The Dockerfile COPY of data/dictionary.json is a fallback for `docker run` without compose;
       # this directory mount overrides it.
       - ./data:/app/data

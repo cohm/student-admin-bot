@@ -308,6 +308,10 @@ class WebConfig(BaseModel):
     # Path (relative to project root) to a passwd-style file:
     #   user:scrypt:<saltb64>:<hashb64>
     users_file: str = "data/web_users"
+    # One KTH account name per line, recorded by the web app while
+    # KTH_OIDC_REQUIRE_WHITELIST=false; those accounts keep access when the
+    # list is required again. Never grants admin. Empty string disables.
+    sso_users_file: str = "data/web_users_sso"
     session_idle_minutes: int = 60
     performance_panel_enabled: bool = False
     # When a user opts into the "Learn more about how this chatbot works"
