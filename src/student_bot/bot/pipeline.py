@@ -51,6 +51,7 @@ from student_bot.bot.retrieval import RetrievalResult, RetrievedChunk, get_reran
 from student_bot.bot.web_retrieval import (
     _extract_targets_with_cfg,
     _is_contact_intent_question,
+    _parse_programme_year_level,
     _question_is_master_eligibility,
     _term_label_sv,
     corpus_programme_substrings_for_query,
@@ -670,6 +671,62 @@ def _master_intent_score_adjust(chunk: "RetrievedChunk") -> float:
     return 0.0
 
 
+# Year-aware adjustments for questions that name a study year ("Vilka kurser
+# läser man i CTFYS årskurs 3?"). Every `/arskursN` page carries all five
+# years, and the cross-encoder ranks prose above bare course-code lists, so
+# without these the year's own course lists ("Årskurs 3 – Obligatoriska (O)")
+# lost their top-K slots to the information texts of *other* years. Measured
+# for CTFYS1/2/3 and CFATE2: the compulsory list ranked 9th–14th of ~39.
+_OTHER_STUDY_YEAR_PENALTY = -8.0
+_ASKED_YEAR_COURSE_LIST_BONUS = 3.0
+# The bonus only for questions about which courses are taken: on "Hur anmäler
+# jag mig till omtentor i årskurs 2?" a lifted course list displaced a
+# neutral chunk and the answer lost its Ladok step (sweep `known-reexam`).
+_COURSE_QUESTION_RE = re.compile(
+    r"\b(?:kurs\w*|courses?|obligatorisk\w*|valbar\w*|valfri\w*|compulsory|mandatory|"
+    r"electives?|optional)\b",
+    re.IGNORECASE,
+)
+_SECTION_STUDY_YEAR_RE = re.compile(r"^\s*(?:årskurs|arskurs|year)\s*([1-9])\b", re.IGNORECASE)
+_FRAGMENT_STUDY_YEAR_RE = re.compile(
+    r"^(?:arskurs|kurslistaar|arskursinformationar|infovvkurserar)([1-9])", re.IGNORECASE
+)
+_COURSE_LIST_SECTION_RE = re.compile(
+    r"^\s*årskurs\s*[1-9]\s*–\s*(?:kurslista\b|.*\((?:O|V|VV|K|KV|VK|R)\)\s*$)", re.IGNORECASE
+)
+
+
+def _chunk_study_year(chunk: "RetrievedChunk") -> int | None:
+    """The study year a study-plan chunk is about, or None if it isn't tied to one.
+
+    Read from the section label ("Årskurs 4 (information)") or, for atlas
+    labels that drop the year ("Valbara masterprogram"), from the store field
+    in the fragment (`#arskursinformationAr4`). Not from the page URL: every
+    `/arskursN` page holds all years.
+    """
+    m = _SECTION_STUDY_YEAR_RE.match(chunk.section_path or "")
+    if m:
+        return int(m.group(1))
+    _, _, fragment = (chunk.rel_source or "").partition("#")
+    m = _FRAGMENT_STUDY_YEAR_RE.match(fragment)
+    return int(m.group(1)) if m else None
+
+
+def _study_year_score_adjust(
+    chunk: "RetrievedChunk", asked_year: int, course_question: bool
+) -> float:
+    """Push other years' chunks down; on a course question, lift the asked
+    year's course lists."""
+    year = _chunk_study_year(chunk)
+    if year is None:
+        return 0.0
+    if year != asked_year:
+        return _OTHER_STUDY_YEAR_PENALTY
+    if course_question and _COURSE_LIST_SECTION_RE.match(chunk.section_path or ""):
+        return _ASKED_YEAR_COURSE_LIST_BONUS
+    return 0.0
+
+
 def _rerank_web_chunks(
     cfg: Config,
     query: str,
@@ -688,11 +745,15 @@ def _rerank_web_chunks(
     master-mapping sections (``eligibilityRequirementsMasterPrograms``,
     ``arskursinformationAr4/Ar5``) and penalises ``specialisations``-derived
     chunks — those are inriktningar/tracks, not the master-programme list.
+    Otherwise, when the question names a study year, other years' study-plan
+    chunks are pushed down and, on a course question, that year's course
+    lists lifted (``_study_year_score_adjust``).
     """
     if not chunks:
         return []
     keep = max(1, cfg.reranker.keep)
     is_master_intent = _question_is_master_eligibility(query)
+    asked_year = _parse_programme_year_level(query)
     try:
         pairs = [(query, c.text) for c in chunks]
         scores = get_reranker(cfg).predict(pairs, batch_size=cfg.reranker.batch_size).tolist()
@@ -705,6 +766,12 @@ def _rerank_web_chunks(
         if is_master_intent:
             for c in chunks:
                 c.rerank_score += _master_intent_score_adjust(c)
+        elif asked_year is not None:
+            # Not on master intent: there the Ar4/Ar5 "Valbara masterprogram"
+            # chunks are wanted whatever year the question names.
+            course_question = bool(_COURSE_QUESTION_RE.search(query))
+            for c in chunks:
+                c.rerank_score += _study_year_score_adjust(c, asked_year, course_question)
 
         # Boost chunks belonging to a programme code mentioned in the query
         prog_codes = {w for w in re.findall(r"\b([A-Z]{5})\b", query)}

@@ -96,6 +96,15 @@ def _names(*needles: str) -> Callable[[object], str | None]:
     return check
 
 
+def _names_at_least(n: int, *needles: str) -> Callable[[object], str | None]:
+    def check(r):
+        body = answer_body(r)
+        found = [x for x in needles if x in body]
+        return None if len(found) >= n else f"names {len(found)} of {needles}, want {n}"
+
+    return check
+
+
 def _cites(needle: str) -> Callable[[object], str | None]:
     """The answer cites a source whose path or URL contains `needle`."""
 
@@ -184,6 +193,14 @@ CASES: list[Case] = [
         "Vilka kurser ingår i CTFYS årskurs 2 HT2024?",
         "study plan with a year supplied",
         lambda r: None if r.answered else "refused",
+    ),
+    Case(
+        "studyplan-compulsory",
+        "studyplan",
+        "Vilka kurser är obligatoriska i CTFYS årskurs 3 HT2024?",
+        "the year's compulsory list survives the web rerank; other years' prose used to "
+        "push it out of the top 8 (HT24 year-3 O list: EI1320 EL1000 SG1218 SH1015 SI1336)",
+        _names_at_least(3, "EI1320", "EL1000", "SG1218", "SH1015", "SI1336"),
     ),
     # --- a known programme adds the study plan, it does not replace the corpus
     Case(
