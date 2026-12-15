@@ -417,7 +417,7 @@
         <div class="row fragment fade-in">
           <div class="n">4</div>
           <div class="what">You're being logged &mdash; and you can opt out.</div>
-          <div class="where">First-DM and first-visit notice; <code>!privacy off</code>; web checkbox.</div>
+          <div class="where">First-DM and first-visit notice; <code>!logging off</code>; web checkbox.</div>
         </div>
         <div class="row fragment fade-in">
           <div class="n">5</div>
@@ -492,7 +492,7 @@
       <ul>
         <li class="fragment fade-in"><strong>Salted SHA-256</strong> user hashes (salt in <code>.env</code>, separate from the DB &mdash; a leaked log file cannot be reverse-mapped)</li>
         <li class="fragment fade-in">First DM and first web visit show a <strong>GDPR notice</strong> with the opt-out</li>
-        <li class="fragment fade-in"><code>!privacy off</code> / <code>!privacy on</code> / <code>!privacy status</code> in Mattermost &mdash; checkbox on the web onboarding card</li>
+        <li class="fragment fade-in"><code>!logging off</code> / <code>!logging on</code> / <code>!logging status</code> in Mattermost &mdash; checkbox on the web onboarding card</li>
         <li class="fragment fade-in">Opted-out users still bump an <strong>anonymous hourly counter</strong> &mdash; operators see volume without content</li>
         <li class="fragment fade-in">Disclosure is tracked once per user in a separate table</li>
       </ul>
