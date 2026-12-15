@@ -52,7 +52,7 @@ The README's ASCII diagram and per-file role table are the fastest way in for co
 - **Re-tune `gate.rerank_top1_min` / `rerank_meanK_min` / `offtopic_top1_max` via `eval/run_eval.py` after any change to embedding model, reranker, or corpus.** Cross-encoder logits are unbounded and model-specific. `offtopic_top1_max` decides whether a refusal names the study counselor — it must stay below every in-domain refusal score, or a student with a real question is told nothing and sent nowhere (`tests/test_counselor_referral.py` guards the margin).
 - **The gate is intentionally biased toward false-refuse.** When tuning, prefer the in-domain min over the OOD max. Cost of refusing a real question = one counselor email; cost of a confident hallucination = wrong policy.
 - **The LLM has no agentic tools — that's the prompt-injection security boundary.** No shell, no MCP, no web fetch, no file write. Don't add any.
-- **Logging is opt-out, not opt-in.** User IDs are salted SHA-256 (salt from `USER_ID_HASH_SALT`). Opted-out traffic still bumps `anon_counter` (lang + gate-pass only). One-shot disclosure tracked in `disclosed`. Surfaces: Mattermost `!privacy off/on/status`, web onboarding checkbox.
+- **Logging is opt-out, not opt-in.** User IDs are salted SHA-256 (salt from `USER_ID_HASH_SALT`). Opted-out traffic still bumps `anon_counter` (lang + gate-pass only). One-shot disclosure tracked in `disclosed`. Surfaces: Mattermost `!logging off/on/status` (`!privacy` is an older alias), web onboarding checkbox.
 - **Citations link via `web.doc_base_url`** (default `/docs`); PDFs use `#page=N`. Changes to `paths.docs_dir` must keep the web static mount in sync.
 - **Reindex is manual** in the sense that nothing in the *app* triggers it: `scripts/reindex.py` is incremental (by `<rel_source>#<idx>` content hash) and never auto-runs. `scripts/maintain.sh` on prod is the one scheduled caller.
 - **A reindex is invisible to already-running services until they restart.** Chroma reads a collection's HNSW segment into memory on the first query in a process and never reloads it, so `web`/`mattermost` keep serving the pre-reindex vectors. `count()` still rises (that reads SQLite) and an eval in a fresh container reports the new index as green — so nothing looks wrong. Always `docker compose restart web mattermost` after reindexing; `tests/test_chroma_reload.py` pins the behaviour.
@@ -75,7 +75,7 @@ The bot deliberately teaches LLM literacy through five repeating surfaces: confi
 |---|---|
 | Retrieval / rerank logic | `src/student_bot/bot/retrieval.py` → re-run `eval/run_eval.py` |
 | Gate / refusal behavior | `bot/gate.py`, `bot/prompts.py` |
-| UI strings, footers, badges | `bot/citations.py`, `bot/prompts.py`, `web/app.py` (`_about_page`), `bot/mattermost_client.py` (GDPR / `!privacy`) |
+| UI strings, footers, badges | `bot/citations.py`, `bot/prompts.py`, `web/app.py` (`_about_page`), `bot/mattermost_client.py` (GDPR / `!logging`) |
 | New config knob | `src/student_bot/config.py` (Pydantic models) + `config.yaml` |
 | Ingest behavior | `src/student_bot/ingest/{parse,chunk,embed}.py` → `scripts/reindex.py` |
 | Privacy / logging | `src/student_bot/logging_db.py` |
