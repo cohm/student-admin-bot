@@ -345,6 +345,18 @@ button:disabled { opacity: 0.5; cursor: progress; }
 .msg .actions button.down:hover { border-color: var(--bad); color: var(--bad); }
 .msg .actions button.active.up { background: #e5f6ec; border-color: var(--good); color: var(--good); }
 .msg .actions button.active.down { background: #f9e7e6; border-color: var(--bad); color: var(--bad); }
+/* "Why?" row after a 👎 (#177): reason chips, then an optional comment. */
+.msg .feedback-reasons { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 13px; }
+.msg .feedback-reasons-prompt { color: var(--muted); }
+.msg .feedback-reason-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.msg .feedback-reasons button { background: transparent; border: 1px solid var(--border); color: var(--fg); font-size: 13px; padding: 3px 8px; border-radius: 12px; cursor: pointer; }
+.msg .feedback-reasons button.feedback-reason:hover { border-color: var(--bad); color: var(--bad); }
+.msg .feedback-reasons button.feedback-reason.active { background: #f9e7e6; border-color: var(--bad); color: var(--bad); }
+.msg .feedback-reasons button.feedback-comment-open { border: 0; padding: 3px 2px; color: var(--muted); text-decoration: underline; border-radius: 0; }
+.msg .feedback-comment { flex-basis: 100%; display: flex; gap: 6px; align-items: flex-end; }
+.msg .feedback-comment.hidden { display: none; }
+.msg .feedback-comment textarea { flex: 1; font: inherit; font-size: 13px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 4px; resize: vertical; }
+.msg .feedback-thanks { color: var(--muted); font-style: italic; }
 .github-link {
   margin-top: 18px;
   padding-top: 12px;

@@ -1,5 +1,6 @@
 """student-bot-stats: per-topic question counts, latency, and 👍/👎 ratios,
-plus the System One ghost mode against the chat model's topic when it has run.
+the reasons given for 👎 (and with --comments, the comments themselves), plus
+the System One ghost mode against the chat model's topic when it has run.
 
 Reads SQLite logs only — does not call the LLM.
 """
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 import click
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from student_bot.bot.topics import load_topics
 from student_bot.config import get_config
@@ -32,7 +34,12 @@ def _parse_since(since: str | None) -> int:
 
 @click.command()
 @click.option("--since", default=None, help="Limit to last 7d / 24h / ISO date.")
-def main(since: str | None):
+@click.option(
+    "--comments",
+    is_flag=True,
+    help="Also print the comments written after a 👎 (free text: may name people).",
+)
+def main(since: str | None, comments: bool):
     cfg = get_config()
     db = LogDB(cfg)
     console = Console()
@@ -85,7 +92,46 @@ def main(since: str | None):
             ratio,
         )
     console.print(body)
+    _print_reasons(console, db.feedback_reason_counts(since_ts), range_label)
+    if comments:
+        _print_comments(console, db.recent_feedback_comments(since_ts), range_label)
     _print_shadow(console, db.shadow_topic_stats(since_ts), range_label)
+
+
+def _print_reasons(console: Console, rows: list[dict], range_label: str) -> None:
+    if not rows:
+        return
+    total = sum(r["n"] for r in rows)
+    t = Table(title=f"👎 by reason ({range_label})")
+    t.add_column("reason")
+    t.add_column("n", justify="right")
+    t.add_column("share", justify="right")
+    for r in rows:
+        t.add_row(r["reason"] or "[dim]none given[/dim]", str(r["n"]), f"{r['n'] / total:.0%}")
+    console.print(t)
+
+
+def _print_comments(console: Console, rows: list[dict], range_label: str) -> None:
+    if not rows:
+        console.print(f"[dim]no 👎 comments ({range_label})[/dim]")
+        return
+    t = Table(title=f"👎 comments, newest first ({range_label})")
+    t.add_column("qa_id", justify="right")
+    t.add_column("date")
+    t.add_column("reason")
+    t.add_column("question")
+    t.add_column("comment")
+    for r in rows:
+        q = r["question"]
+        t.add_row(
+            str(r["qa_id"]) if r["qa_id"] is not None else "-",
+            datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M"),
+            r["reason"] or "",
+            # Text(), not str: student text must not be read as rich markup.
+            Text(q if len(q) <= 80 else q[:79] + "…"),
+            Text(r["comment"]),
+        )
+    console.print(t)
 
 
 def _ms(v: int | None) -> str:

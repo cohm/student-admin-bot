@@ -335,6 +335,12 @@ If you change the wording, edit:
     table)
 - Opted-out traffic is not stored, but a coarse hourly counter (lang, gate
   pass) is incremented in `anon_counter` so operators can still see volume.
+- After a 👎 in the web UI, a student can pick a reason (wrong, incomplete,
+  misunderstood, outdated, other) and add a comment. Both go into
+  `feedback.reason` / `feedback.comment`. The comment is stored verbatim,
+  like questions (nothing redacts either), and is dropped, the reason kept,
+  when the asker has opted out. `/stats` shows only the counts per reason;
+  the comments are read with `student-bot-stats --comments` on the host.
 - Disclosure happens once per user: first DM, first web visit. Tracked in
   the `disclosed` table.
 
