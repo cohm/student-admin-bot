@@ -151,10 +151,15 @@ def _parse_markdown(path: Path) -> tuple[str, list[int | None]]:
     return text, [None] * len(text.splitlines())
 
 
+def rel_source_of(path: Path, docs_root: Path) -> str:
+    """The `rel_source` a file's chunks carry in Chroma."""
+    return str(path.relative_to(docs_root))
+
+
 def parse_file(path: Path, cfg: Config, docs_root: Path) -> ParsedDoc | None:
     """Parse one file. Returns None if format isn't supported."""
     suffix = path.suffix.lower()
-    rel = str(path.relative_to(docs_root))
+    rel = rel_source_of(path, docs_root)
 
     if suffix == ".pdf":
         use_docling = rel in cfg.ingest.docling_files or path.name in cfg.ingest.docling_files
@@ -191,4 +196,4 @@ def iter_corpus(cfg: Config) -> list[Path]:
     return sorted(out)
 
 
-__all__ = ["ParsedDoc", "Header", "parse_file", "iter_corpus"]
+__all__ = ["ParsedDoc", "Header", "parse_file", "iter_corpus", "rel_source_of"]
