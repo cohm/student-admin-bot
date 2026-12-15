@@ -5,6 +5,11 @@ the next query (no restart). Matches whole words case-insensitively after
 NFC normalisation, so "kex-jobb" and "KEX-jobb" hit the same entry whether
 the source is a Swedish-decomposed filename or a precomposed user message.
 
+Swedish entries (`lang: sv`) of at least `_MIN_INFLECT_LEN` characters also
+match their inflected forms: "kexet", "kexets", "tentan", "tentorna" all hit
+their entry (#178). Compounds without a hyphen ("kexjobb") are not derived,
+since a prefix match would over-match; list them as entries of their own.
+
 Usage:
     j = Jargon.from_config(cfg)
     expanded, hits = j.expand_query("Hur fungerar KEX-jobb?", lang="sv")
@@ -48,6 +53,32 @@ def _nfc_lower(s: str) -> str:
     return unicodedata.normalize("NFC", s).lower()
 
 
+# Endings a Swedish noun takes: definite (-en/-et/-n/-t), plural (-ar/-er,
+# -arna/-erna), and the genitive -s on each. Not exhaustive: umlaut plurals
+# and the like need entries of their own.
+_SV_SUFFIXES: tuple[str, ...] = (
+    "s", "n", "t", "ns", "ts",
+    "en", "et", "ens", "ets",
+    "ar", "er", "arna", "erna", "arnas", "ernas",
+)  # fmt: skip
+# First-declension nouns in -a drop it before -or ("tenta" → "tentor").
+_SV_A_SUFFIXES: tuple[str, ...] = ("or", "ors", "orna", "ornas")
+# Shorter keys ("pa", "lp", "kå") would turn into other words ("pan", "kås").
+_MIN_INFLECT_LEN = 3
+
+
+def _surface_forms(entry: "JargonEntry") -> list[str]:
+    """Every form that should hit `entry`: the key itself, plus its Swedish
+    inflections when the entry is Swedish and long enough."""
+    key = entry.key
+    if entry.lang != "sv" or len(key) < _MIN_INFLECT_LEN or not key[-1].isalpha():
+        return [key]
+    forms = [key] + [key + suf for suf in _SV_SUFFIXES]
+    if key.endswith("a"):
+        forms += [key[:-1] + suf for suf in _SV_A_SUFFIXES]
+    return forms
+
+
 def _read_json(path: Path) -> dict:
     if not path.exists():
         return {"version": 1, "entries": {}}
@@ -73,6 +104,9 @@ class Jargon:
         self._mtime = 0.0
         self._entries: dict[str, JargonEntry] = {}
         self._pattern: re.Pattern | None = None
+        # Lowercase surface form → entry key. Keys map to themselves; the
+        # inflected forms of Swedish entries map to their key.
+        self._forms: dict[str, str] = {}
         self._reload_locked()
 
     @classmethod
@@ -115,18 +149,30 @@ class Jargon:
                 added_ts=body.get("added_ts", "") or "",
             )
         self._entries = entries
-        self._pattern = self._compile(entries)
+        self._forms = self._build_forms(entries)
+        self._pattern = self._compile(self._forms)
         try:
             self._mtime = self._path.stat().st_mtime if self._path.exists() else 0.0
         except OSError:
             self._mtime = 0.0
 
     @staticmethod
-    def _compile(entries: dict[str, JargonEntry]) -> re.Pattern | None:
-        if not entries:
+    def _build_forms(entries: dict[str, JargonEntry]) -> dict[str, str]:
+        # Keys first, so a word that is itself an entry always resolves to
+        # that entry, never to another entry it happens to inflect.
+        forms = {key: key for key in entries}
+        for key, entry in entries.items():
+            for form in _surface_forms(entry):
+                forms.setdefault(form, key)
+        return forms
+
+    @staticmethod
+    def _compile(forms: dict[str, str]) -> re.Pattern | None:
+        if not forms:
             return None
-        # Longest-first so "kex-jobb" matches before a hypothetical "kex".
-        keys = sorted(entries.keys(), key=len, reverse=True)
+        # Longest-first so "kex-jobb" matches before "kex", and "kexets"
+        # before "kexet".
+        keys = sorted(forms.keys(), key=len, reverse=True)
         alt = "|".join(re.escape(k) for k in keys)
         # \b on both sides — works for terms whose first/last char is a word
         # character. For terms ending in a non-word char we'd need a custom
@@ -139,6 +185,10 @@ class Jargon:
         self._reload_if_changed()
         return sorted(self._entries.values(), key=lambda e: e.key)
 
+    def _entry_for(self, matched: str) -> JargonEntry | None:
+        key = self._forms.get(_nfc_lower(matched))
+        return self._entries.get(key) if key else None
+
     def find(self, text: str, *, lang: str | None = None) -> list[JargonEntry]:
         """Unique entries hit by `text`, in order of first appearance."""
         self._reload_if_changed()
@@ -148,13 +198,12 @@ class Jargon:
         seen: set[str] = set()
         hits: list[JargonEntry] = []
         for m in self._pattern.finditer(norm):
-            key = _nfc_lower(m.group(1))
-            entry = self._entries.get(key)
-            if not entry or key in seen:
+            entry = self._entry_for(m.group(1))
+            if not entry or entry.key in seen:
                 continue
             if lang and not entry.matches_lang(lang):
                 continue
-            seen.add(key)
+            seen.add(entry.key)
             hits.append(entry)
         return hits
 
@@ -175,17 +224,16 @@ class Jargon:
         emitted: set[str] = set()
 
         def repl(m: re.Match) -> str:
-            key = _nfc_lower(m.group(1))
-            entry = self._entries.get(key)
+            entry = self._entry_for(m.group(1))
             if not entry:
                 return m.group(0)
             if lang and not entry.matches_lang(lang):
                 return m.group(0)
             # Only add the expansion the first time per query so we don't
             # spam if the user repeats the term.
-            if key in emitted:
+            if entry.key in emitted:
                 return m.group(0)
-            emitted.add(key)
+            emitted.add(entry.key)
             return f"{m.group(0)} ({entry.expansion})"
 
         expanded = self._pattern.sub(repl, norm)

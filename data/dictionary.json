@@ -201,6 +201,14 @@
       "definition": "Tjänstgöring i Försvarsmakten — räknas som särskilt skäl för studieuppehåll.",
       "added_by": "admin (accepted from student suggestion)",
       "added_ts": "2026-05-20"
+    },
+    "kexjobb": {
+      "term": "KEXjobb",
+      "expansion": "kandidatexamensarbete",
+      "lang": "sv",
+      "definition": "Examensarbete på kandidatnivå, oftast 15 hp, sista terminen på grundnivån.",
+      "added_by": "admin",
+      "added_ts": "2026-12-15"
     }
   }
 }
