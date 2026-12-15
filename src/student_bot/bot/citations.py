@@ -42,14 +42,16 @@ _DEDUP_YEAR_TOKEN_RE = re.compile(r"\bÅrskurs\s+\d+\b|\bYear\s+\d+\b", re.IGNOR
 def _chunk_dedup_key(c: RetrievedChunk) -> tuple:
     """Dedup chunks by (source, year-normalized text-hash, page).
 
-    The KTH study-plan SPA returns identical JSON on `/arskurs1..5` sidebar
-    routes, so the per-year "behörighetsgivande kurser per masterprogram"
-    block gets emitted five times under different `Årskurs N` headings —
-    same 1134-byte body, only the year integer differs. Normalising the
-    `Årskurs N` / `Year N` tokens in the text before hashing makes those
-    five chunks share a key. If KTH ever differentiates the data per year,
-    the bodies will differ outside the year token and the hash will still
-    diverge — so this is defensive, not aggressive.
+    The KTH study-plan SPA returns the same JSON, all five years, on the
+    `/arskurs1..5` sidebar routes. The "behörighetsgivande kurser per
+    masterprogram" block used to be extracted from it on every route and
+    emitted five times under different `Årskurs N` headings. The extractor
+    is now year-bound (`_eligibility_text_from_store`), so that no longer
+    happens; the normalisation stays as a defence against any per-year chunk
+    that repeats across routes. Normalising the `Årskurs N` / `Year N`
+    tokens before hashing makes such copies share a key, while bodies that
+    differ outside the year token still hash apart — defensive, not
+    aggressive.
 
     Non-study-plan chunks aren't affected: different PDF pages or markdown
     sections have different text, so the hashes differ. PDF pages also

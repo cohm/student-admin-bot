@@ -102,7 +102,7 @@ def _store_for(name: str):
 
 
 def test_extractor_finds_block_in_ctfys_ht2023():
-    text = wr._eligibility_text_from_store(_store_for("program_CTFYS_20232_arskurs3.html"))
+    text = wr._eligibility_text_from_store(_store_for("program_CTFYS_20232_arskurs3.html"), 3)
     assert text is not None
     # The Datalogi entry (with KTH's own typo) must appear, with all three
     # required courses, so retrieval has the answer the bot needs.
@@ -113,7 +113,7 @@ def test_extractor_finds_block_in_ctfys_ht2023():
 
 
 def test_extractor_finds_block_in_cfate_ht2023():
-    text = wr._eligibility_text_from_store(_store_for("program_CFATE_20232_arskurs3.html"))
+    text = wr._eligibility_text_from_store(_store_for("program_CFATE_20232_arskurs3.html"), 3)
     assert text is not None
     # CFATE uses a different format ("Behörighetsgivande kurser till
     # masterprogram" header + master codes in parens). TTFYM (Teknisk fysik)
@@ -126,14 +126,18 @@ def test_extractor_finds_block_in_cfate_ht2023():
 def test_extractor_returns_none_for_ctfys_ht2024():
     # KTH dropped the block from CTFYS HT2024. Without this returning None,
     # the cross-cohort fallback would never fire.
-    assert wr._eligibility_text_from_store(_store_for("program_CTFYS_20242_arskurs3.html")) is None
+    assert (
+        wr._eligibility_text_from_store(_store_for("program_CTFYS_20242_arskurs3.html"), 3) is None
+    )
 
 
 def test_extractor_returns_none_for_celte_ht2023():
     # CELTE never carries the block at all. The fallback can't help here;
     # this test pins that the extractor doesn't false-positive on adjacent
     # text like "behörighet" without "behörighetsgivande".
-    assert wr._eligibility_text_from_store(_store_for("program_CELTE_20232_arskurs3.html")) is None
+    assert (
+        wr._eligibility_text_from_store(_store_for("program_CELTE_20232_arskurs3.html"), 3) is None
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -307,3 +311,113 @@ def test_fallback_noop_when_no_prior_term_has_block(stub_network, cfg, patterns,
     # No fallback chunk added; original structured chunk count unchanged.
     assert len(chunks) == len(structured)
     assert all("fallback" not in (c.chunk_id or "") for c in chunks)
+
+
+# -----------------------------------------------------------------------------
+# The block belongs to one study year
+# -----------------------------------------------------------------------------
+#
+# Every /arskursN page ships the store for all five years. The extractor used to
+# walk all of it and take the longest match, so the CTFYS year-4 and year-5
+# pages served year 3's course list as "Årskurs 4 – behörighetsgivande kurser"
+# — and the bot answered "what is in CTFYS year 4?" with year 3's compulsory
+# courses. program_CTFYS_20232_arskurs4.html is the live page, captured
+# 2026-12-15: it carries year 3's block in `studyYears` and in
+# `studyProgramme.{kurslistaar3,arskursinformationAr3}`.
+
+_Y4_URL = "https://www.kth.se/student/kurser/program/CTFYS/20232/arskurs4"
+# Year-3 compulsory courses: in year 3's course list, never in its prerequisites text.
+_YEAR3_COMPULSORY = ("EI1320", "EL1000", "SG1218", "SH1015", "SI1336")
+
+
+def test_extractor_finds_nothing_for_a_year_without_the_block():
+    store = _store_for("program_CTFYS_20232_arskurs4.html")
+    for year in (1, 2, 4, 5):
+        assert wr._eligibility_text_from_store(store, year) is None, year
+
+
+def test_extractor_still_finds_year_3_in_a_year_4_store():
+    text = wr._eligibility_text_from_store(_store_for("program_CTFYS_20232_arskurs4.html"), 3)
+    assert text is not None
+    assert "SF1677" in text and "DD2352" in text
+
+
+def test_extractor_prefers_the_information_text_over_the_course_list():
+    # kurslistaar3 is longer — the whole course table with the block appended —
+    # so "longest wins" picked it and the chunk carried year 3's compulsory courses.
+    text = wr._eligibility_text_from_store(_store_for("program_CTFYS_20232_arskurs4.html"), 3)
+    assert not any(code in text for code in _YEAR3_COMPULSORY)
+
+
+def test_extractor_is_year_bound_in_the_older_store_layout_too():
+    # Fixtures from 2026-05 predate the studyProgramme fields; the block sat in
+    # studyYears[year 3] only, and leaked to other years the same way.
+    store = _store_for("program_CTFYS_20232_arskurs3.html")
+    assert wr._eligibility_text_from_store(store, 3) is not None
+    assert wr._eligibility_text_from_store(store, 4) is None
+
+
+def test_year_4_page_has_no_eligibility_chunk_and_no_year_3_courses_as_year_4():
+    html = _load("program_CTFYS_20232_arskurs4.html")
+    chunks = wr._studyplan_chunks_from_html(html, final_url=_Y4_URL, fetched_at=int(time.time()))
+    assert _eligibility_chunks(chunks) == []
+    for c in chunks:
+        if (c.section_path or "").startswith("Årskurs 4"):
+            assert not any(code in c.text for code in _YEAR3_COMPULSORY), c.section_path
+
+
+def _recording_fetch(monkeypatch, url_fixtures: dict[str, str]) -> list[str]:
+    fetched: list[str] = []
+
+    def _fetch(url, _cfg):
+        fetched.append(url)
+        name = url_fixtures.get(url)
+        if not name:
+            raise FileNotFoundError(f"no fixture registered for {url}")
+        return url, _load(name)
+
+    monkeypatch.setattr(wr, "_fetch_html", _fetch)
+    monkeypatch.setattr(wr, "_is_allowed_url", lambda u, c, p: True)
+    return fetched
+
+
+def _run_fallback(html, url, cfg, patterns):
+    structured = wr._studyplan_chunks_from_html(html, final_url=url, fetched_at=int(time.time()))
+    chunks: list = list(structured)
+    wr._maybe_emit_fallback_eligibility(
+        html=html,
+        final_url=url,
+        structured=structured,
+        cfg=cfg,
+        patterns=patterns,
+        cache=_FakeCache(),
+        visited={url},
+        chunks=chunks,
+        source_urls=[],
+    )
+    return [c for c in chunks if "fallback" in (c.chunk_id or "")]
+
+
+def test_fallback_skips_a_year_whose_cohort_has_the_block_elsewhere(monkeypatch, cfg, patterns):
+    # HT2023 has the block for year 3, so year 4 has none by design: looking
+    # back at older cohorts would cost up to three fetches for nothing.
+    fetched = _recording_fetch(monkeypatch, {})
+    html = _load("program_CTFYS_20232_arskurs4.html")
+    assert _run_fallback(html, _Y4_URL, cfg, patterns) == []
+    assert fetched == []
+
+
+def test_fallback_stops_at_a_prior_cohort_with_the_block_for_another_year(
+    monkeypatch, cfg, patterns
+):
+    # The requested cohort has no block at all (the HT2024 fixture, posing as a
+    # year-4 page), so the fallback looks back. HT2023 has it — for year 3 —
+    # which settles that year 4 has none: no further fetch, no chunk.
+    prior = "https://www.kth.se/student/kurser/program/CTFYS/20232/arskurs4"
+    older = "https://www.kth.se/student/kurser/program/CTFYS/20222/arskurs4"
+    monkeypatch.setattr(wr, "_prior_term_year_urls", lambda *_a, **_k: [prior, older])
+    fetched = _recording_fetch(monkeypatch, {prior: "program_CTFYS_20232_arskurs4.html"})
+    html = _load("program_CTFYS_20242_arskurs3.html")
+    url = "https://www.kth.se/student/kurser/program/CTFYS/20242/arskurs4"
+    assert _run_fallback(html, url, cfg, patterns) == []
+    assert fetched == [prior]
