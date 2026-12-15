@@ -90,6 +90,46 @@ _AMBIGUOUS_PROGRAM_CODES = frozenset({"MEDIA", "TIMES"})
 
 _PROGRAM_CODE_RE = re.compile(r"\b[A-Za-z]{5}\b")
 
+# "CTFYS3": a programme code with the year of the plan glued on, the way
+# students write it (#176). One digit, 1-5: no KTH programme runs longer, and
+# the trailing \b keeps "CTFYS35" or "CTFYS3a" out.
+_PROGRAM_YEAR_RE = re.compile(r"\b([A-Za-z]{5})([1-5])\b")
+
+
+def _expand_program_years(cfg: Config, text: str) -> str:
+    """Rewrite "CTFYS3" to "CTFYS årskurs 3" for known programme codes.
+
+    The trailing digit takes away the word boundary every code detector relies
+    on, so "CTFYS3" was invisible as both a programme and a year. Spelled out,
+    it goes down the same path as "CTFYS årskurs 3" in the router and retrieval.
+
+    The digit is the year of the plan the question is about — not the asker's
+    own year, and not an admission round — so this is a text rewrite only and
+    deliberately touches nothing in the picker or admission-round logic.
+
+    Always "årskurs", whatever the language: the router reads it either way, and
+    the retrieval query is not language-steered (see `_resolve_program_codes`).
+    The case the student typed is kept. Idempotent.
+    """
+    if not text or not _PROGRAM_YEAR_RE.search(text):
+        return text
+    try:
+        from student_bot.bot.web_retrieval import _get_program_aliases
+
+        known = {str(code).upper() for code in _get_program_aliases(cfg).values()}
+    except Exception as e:  # alias table is best-effort; never break a query
+        log.warning("failed to load program aliases: %s", e)
+        return text
+
+    def repl(m: re.Match) -> str:
+        code, year = m.group(1), m.group(2)
+        upper = code.upper()
+        if upper not in known or (upper in _AMBIGUOUS_PROGRAM_CODES and code != upper):
+            return m.group(0)
+        return f"{code} årskurs {year}"
+
+    return _PROGRAM_YEAR_RE.sub(repl, text)
+
 
 def _resolve_program_codes(cfg: Config, text: str, lang: str | None = None) -> dict[str, str]:
     """Map programme codes appearing in `text` to their official long names.
@@ -265,11 +305,12 @@ def build_retrieval_query(
 ) -> tuple[str, list[JargonEntry], dict[str, str]]:
     """Build the query string retrieval actually sees.
 
-    Two expansions, in order: jargon ("PA" -> "PA (programansvarig)") and
-    programme codes ("CFATE" -> "CFATE (Civilingenjörsutbildning i
-    farkostteknik)"). Both keep the original surface form, so downstream
-    consumers that key off the raw token — notably the dynamic-web router —
-    still see it.
+    Three expansions, in order: programme years ("CTFYS3" -> "CTFYS årskurs
+    3"), jargon ("PA" -> "PA (programansvarig)") and programme codes ("CFATE"
+    -> "CFATE (Civilingenjörsutbildning i farkostteknik)"). The year rewrite
+    must come first: until it runs, the code in "CTFYS3" cannot be found. All
+    three keep the code as typed, so downstream consumers that key off the raw
+    token — notably the dynamic-web router — still see it.
 
     Shared with `eval/run_eval.py` deliberately. The harness used to apply
     jargon expansion only, so it scored a different string than production
@@ -280,6 +321,7 @@ def build_retrieval_query(
     the latter two to build the prompt glossary; retrieval needs only the
     first.
     """
+    text = _expand_program_years(cfg, text)
     expanded = text
     hits: list[JargonEntry] = []
     if jargon is not None:
@@ -960,9 +1002,10 @@ def answer(
     # name the programme it is answering about. Resolved again with `lang`:
     # the glossary should name the programme in the conversation's language,
     # while the retrieval query deliberately does not — see
-    # `_resolve_program_codes`.
+    # `_resolve_program_codes`. Resolved from the codes already found rather
+    # than from the raw text, which cannot see the code in "CTFYS3" (#176).
     glossary_md = _glossary_with_codes(
-        glossary_md, lang, _resolve_program_codes(cfg, contextual_q, lang)
+        glossary_md, lang, _resolve_program_codes(cfg, " ".join(code_to_name), lang)
     )
 
     web_result = maybe_fetch_dynamic_web(

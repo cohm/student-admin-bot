@@ -578,6 +578,11 @@ Behavior:
   so the user can open it directly.
 - Program-name lookups are alias-driven (code and casual names): aliases are
   refreshed from KTH's programme index pages (SV+EN) and cached locally.
+- A known code with a year digit glued on, as students write it (`CTFYS3`), is
+  rewritten to `CTFYS årskurs 3` before retrieval (`_expand_program_years` in
+  `bot/pipeline.py`). The digit is the year of the plan the question is about,
+  not the asker's own year or admission round, so it does not affect which
+  admission round is used.
 
 Hard constraints:
 

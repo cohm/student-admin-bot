@@ -119,3 +119,55 @@ class TestExpandProgramCodes:
         assert pl._expand_program_codes("Hur överklagar jag ett betyg?", {}) == (
             "Hur överklagar jag ett betyg?"
         )
+
+
+class TestExpandProgramYears:
+    """The token "CTFYS3" means year 3 of the CTFYS plan (#176). Spelled out, it takes the
+    existing "årskurs N" path; nothing about admission rounds is inferred."""
+
+    def test_code_with_year_is_spelled_out(self, cfg):
+        out = pl._expand_program_years(cfg, "Vilka kurser läser man i CTFYS3?")
+        assert out == "Vilka kurser läser man i CTFYS årskurs 3?"
+
+    def test_lowercase_keeps_the_surface_form(self, cfg):
+        assert pl._expand_program_years(cfg, "kurser i ctfys3") == "kurser i ctfys årskurs 3"
+
+    def test_ambiguous_code_needs_uppercase(self, cfg):
+        assert pl._expand_program_years(cfg, "media3") == "media3"
+        assert pl._expand_program_years(cfg, "MEDIA3") == "MEDIA årskurs 3"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Hur klarar jag SF1625?",  # course codes: two letters, not five
+            "DD2352 och SF1626",
+            "CTFYS35",  # two digits
+            "CTFYS3a",  # not a whole token
+            "CTFYS0",
+            "CTFYS6",
+            "ABCDE3",  # five letters, but not a programme code
+            "Vilka kurser läser man i CTFYS årskurs 3?",  # idempotent
+        ],
+    )
+    def test_leaves_everything_else_alone(self, cfg, text):
+        assert pl._expand_program_years(cfg, text) == text
+
+    def test_failing_alias_table_leaves_text_untouched(self, monkeypatch):
+        from student_bot.bot import web_retrieval
+
+        def boom(_cfg):
+            raise RuntimeError("no alias table")
+
+        monkeypatch.setattr(web_retrieval, "_get_program_aliases", boom)
+        assert pl._expand_program_years(object(), "CTFYS3") == "CTFYS3"
+
+    def test_retrieval_query_sees_both_programme_and_year(self, cfg):
+        from student_bot.bot.web_retrieval import _parse_programme_year_level
+
+        expanded, _hits, code_to_name = pl.build_retrieval_query(
+            cfg, "Vilka kurser läser man i CTFYS3?", "sv"
+        )
+        assert code_to_name == {"CTFYS": "civilingenjörsutbildning i teknisk fysik"}
+        assert "Civilingenjörsutbildning i teknisk fysik" in expanded
+        assert "årskurs 3" in expanded
+        assert _parse_programme_year_level(expanded) == 3

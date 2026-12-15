@@ -168,6 +168,17 @@ CASES: list[Case] = [
         ),
     ),
     Case(
+        "studyplan-compact",
+        "studyplan",
+        "Vilka kurser läser man i CTFYS3?",
+        "#176: 'CTFYS3' is read as CTFYS årskurs 3, with no programme known beforehand",
+        lambda r: (
+            None
+            if ("antagningsomgång" in answer_body(r) or r.defaulted_admission_term)
+            else "'CTFYS3' did not route to the study plan"
+        ),
+    ),
+    Case(
         "studyplan-year",
         "studyplan",
         "Vilka kurser ingår i CTFYS årskurs 2 HT2024?",
