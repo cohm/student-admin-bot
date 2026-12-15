@@ -1,4 +1,5 @@
-"""renderMarkdown must not let a link URL break out of its href (#147).
+"""renderMarkdown must not let a link URL break out of its href (#147), nor
+let bold/italic reach into the link markup it generates (#152).
 
 Since #145 an admin can open another user's turn from /stats, and that turn's
 answer is drawn with the same renderMarkdown as a chat bubble. A model-emitted
@@ -74,6 +75,46 @@ def test_ordinary_links_and_formatting_still_render():
     )
     assert "<strong>schemat</strong>" in html
     assert _render("Det är _snart_ dags.") == "<p>Det är <em>snart</em> dags.</p>"
+
+
+LINK = '<a href="https://www.kth.se/student" target="_blank" rel="noopener">KTH</a>'
+
+
+@needs_node
+def test_italic_later_on_the_line_does_not_reach_into_a_link():
+    """The `_` in target="_blank" used to pair with the one in `_snart_` (#152)."""
+    html = _render("Se [KTH](https://www.kth.se/student) och _snart_.")
+    assert html == f"<p>Se {LINK} och <em>snart</em>.</p>"
+
+
+@needs_node
+def test_italic_before_a_link_on_the_same_line():
+    html = _render("_Obs:_ se [KTH](https://www.kth.se/student) och _snart_.")
+    assert html == f"<p><em>Obs:</em> se {LINK} och <em>snart</em>.</p>"
+
+
+@needs_node
+def test_underscores_in_a_url_survive():
+    html = _render("Se [sidan](https://www.kth.se/a_b_c) och _här_ står det.")
+    assert '<a href="https://www.kth.se/a_b_c" target="_blank" rel="noopener">sidan</a>' in html
+    assert "<em>här</em>" in html
+    assert html.count("<em>") == 1
+
+
+@needs_node
+def test_link_labels_and_emphasis_around_links_still_render():
+    html = _render("**[KTH](https://www.kth.se/student)** och [_snart_](/docs/a_b.pdf)")
+    assert html == (
+        f"<p><strong>{LINK}</strong> och "
+        '<a href="/docs/a_b.pdf" target="_blank" rel="noopener"><em>snart</em></a></p>'
+    )
+    assert _render("_läs [KTH](https://www.kth.se/student) nu_") == f"<p><em>läs {LINK} nu</em></p>"
+
+
+@needs_node
+def test_a_placeholder_lookalike_in_the_text_is_inert():
+    html = _render("a\u00000\u0000b [KTH](https://www.kth.se/student)")
+    assert html == f"<p>a0b {LINK}</p>"
 
 
 @needs_node

@@ -1504,15 +1504,23 @@ function renderMarkdown(text) {
   // text rendered here can be model output from another user's turn (#147).
   const esc = escapeAttr;
 
+  const emphasis = (s) =>
+    s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/_([^_]+)_/g, "<em>$1</em>");
+
+  // Links are swapped for placeholders before bold/italic run, and put back
+  // after, so those rules never see the generated <a> markup: the italic rule
+  // used to pair the `_` in target="_blank" (or in a URL) with an underscore
+  // later on the line (#152). Labels get bold/italic on their own. Running
+  // italics before links instead would break URLs that contain `_`.
   const renderInline = (s) => {
-    let out = esc(s);
-    out = out.replace(
-      /\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)/g,
-      (_, lbl, href) => `<a href="${href}" target="_blank" rel="noopener">${lbl}</a>`
-    );
-    out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    out = out.replace(/_([^_]+)_/g, "<em>$1</em>");
-    return out;
+    const links = [];
+    let out = esc(s).replace(/\u0000/g, "");
+    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)/g, (_, lbl, href) => {
+      links.push(`<a href="${href}" target="_blank" rel="noopener">${emphasis(lbl)}</a>`);
+      return `\u0000${links.length - 1}\u0000`;
+    });
+    out = emphasis(out);
+    return out.replace(/\u0000(\d+)\u0000/g, (_, i) => links[Number(i)]);
   };
 
   const lines = (text || "").split("\n");
