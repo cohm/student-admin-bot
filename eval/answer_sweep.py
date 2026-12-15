@@ -264,6 +264,16 @@ CASES: list[Case] = [
         "English collision: 'engineering physics' is both CTFYS and TTFYM",
         _names("TTFYM"),
     ),
+    Case(
+        "jargon-inflected",
+        "glossary",
+        "Hur många hp är kexet?",
+        "#178 an inflected term ('kexet') still hits its dictionary entry",
+        lambda r: (
+            (None if any(e.key == "kex" for e in r.jargon_hits) else "'kexet' was not read as KEX")
+            or _names("examensarbete")(r)
+        ),
+    ),
     # --- refusals (#84, #127) -----------------------------------------------
     Case(
         "offtopic-sv",
