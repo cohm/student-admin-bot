@@ -1,4 +1,15 @@
-"""Walk the corpus, parse, chunk, embed, upsert. Idempotent via content hashes."""
+"""Walk the corpus, parse, chunk, embed, upsert. Idempotent via content hashes.
+
+Deletes only what is gone: chunks of files no longer on disk, and chunk ids a
+file read in this run no longer produces. A file that fails to parse, parses
+empty, or is left out by --limit keeps its chunks (#156). The last line,
+`parse_failed=F kept_unparsed=K`, is what scripts/maintain.sh turns into a
+warning: F files raised while parsing, K files were not read but still have
+(now possibly outdated) chunks in the index. A file that always parses empty
+and has no chunks counts in neither, so it does not warn every week.
+
+Exits 1 before writing anything when the corpus has no files or none parses.
+"""
 
 from __future__ import annotations
 
@@ -12,12 +23,12 @@ from rich.table import Table
 from student_bot.config import get_config
 from student_bot.ingest.chunk import chunk_document
 from student_bot.ingest.embed import (
-    delete_missing_sources,
+    delete_stale_chunks,
     get_chroma_collection,
     token_count_fn,
     upsert_chunks,
 )
-from student_bot.ingest.parse import iter_corpus, parse_file
+from student_bot.ingest.parse import iter_corpus, parse_file, rel_source_of
 
 
 @click.command()
@@ -25,15 +36,22 @@ from student_bot.ingest.parse import iter_corpus, parse_file
 @click.option("--limit", type=int, default=None, help="Process at most N files.")
 def main(dry_run: bool, limit: int | None):
     cfg = get_config()
-    console = Console()
+    # No wrapping: rich breaks lines at 80 columns when not on a terminal,
+    # which split file paths in `parse fail` / `kept old chunks` lines across
+    # two lines of the log maintain.sh points to (and broke a test in CI).
+    console = Console(soft_wrap=True)
     docs_root = cfg.absolute(cfg.paths.docs_dir).resolve()
     if not docs_root.exists():
         console.print(f"[red]docs_dir does not exist: {docs_root}[/red]")
         sys.exit(1)
 
-    files = iter_corpus(cfg)
-    if limit:
-        files = files[:limit]
+    all_files = iter_corpus(cfg)
+    if not all_files:
+        # An empty corpus would otherwise delete the whole index.
+        console.print(f"[red]no corpus files under {docs_root}; nothing written[/red]")
+        sys.exit(1)
+    on_disk = {rel_source_of(p, docs_root) for p in all_files}
+    files = all_files[:limit] if limit else all_files
     console.print(f"Found [bold]{len(files)}[/bold] candidate files under {docs_root}")
 
     if dry_run:
@@ -44,18 +62,27 @@ def main(dry_run: bool, limit: int | None):
         count_tokens = token_count_fn(cfg)
 
     docs = []
-    skipped = []
+    # Files this run tried and could not read; they keep their old chunks.
+    not_parsed: list[str] = []
+    failed: list[str] = []
     for path in files:
+        rel = rel_source_of(path, docs_root)
         try:
             d = parse_file(path, cfg, docs_root)
         except Exception as e:
-            console.print(f"[red]parse fail[/red] {path.name}: {e}")
-            skipped.append((path, str(e)))
+            console.print(f"[red]parse fail[/red] {rel}: {e}")
+            not_parsed.append(rel)
+            failed.append(rel)
             continue
         if d is None:
-            console.print(f"[yellow]parsed empty[/yellow] {path.relative_to(docs_root)}")
+            console.print(f"[yellow]parsed empty[/yellow] {rel}")
+            not_parsed.append(rel)
             continue
         docs.append(d)
+
+    if not docs:
+        console.print("[red]no file parsed; nothing written[/red]")
+        sys.exit(1)
 
     all_chunks = []
     per_file_counts: list[tuple[str, int, str, str]] = []
@@ -71,7 +98,7 @@ def main(dry_run: bool, limit: int | None):
     table.add_column("metric")
     table.add_column("value")
     table.add_row("files parsed", str(len(docs)))
-    table.add_row("files skipped", str(len(skipped)))
+    table.add_row("files not parsed", str(len(not_parsed)))
     table.add_row("chunks total", str(len(all_chunks)))
     table.add_row("by type", str(dict(type_counts)))
     table.add_row("by language", str(dict(lang_counts)))
@@ -89,14 +116,22 @@ def main(dry_run: bool, limit: int | None):
         return
 
     written = upsert_chunks(cfg, all_chunks)
-    present = {d.rel_source for d in docs}
-    present_ids = {c.chunk_id for c in all_chunks}
-    deleted = delete_missing_sources(cfg, present, present_ids)
+    deleted, kept = delete_stale_chunks(
+        cfg,
+        on_disk=on_disk,
+        read={d.rel_source for d in docs},
+        produced_ids={c.chunk_id for c in all_chunks},
+    )
     coll = get_chroma_collection(cfg)
+    kept_unparsed = sorted(kept & set(not_parsed))
+    for rel in kept_unparsed:
+        console.print(f"[yellow]kept old chunks[/yellow] {rel}")
+    # maintain.sh greps both summary lines; keep their shape.
     console.print(
         f"[green]upserted={written}[/green] [yellow]deleted={deleted}[/yellow] "
         f"collection_size={coll.count()}"
     )
+    console.print(f"parse_failed={len(failed)} kept_unparsed={len(kept_unparsed)}")
 
 
 if __name__ == "__main__":

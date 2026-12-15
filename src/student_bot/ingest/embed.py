@@ -153,32 +153,45 @@ def upsert_chunks(cfg: Config, chunks: Iterable[Chunk], batch_size: int = 64) ->
     return written
 
 
-def delete_missing_sources(
+def delete_stale_chunks(
     cfg: Config,
-    present_rel_sources: set[str],
-    present_chunk_ids: set[str] | None = None,
-) -> int:
-    """Drop chunks whose rel_source is no longer in the corpus, and (when
-    `present_chunk_ids` is supplied) drop chunks whose id is no longer
-    produced — e.g. when a file's chunk count shrinks because the chunker
-    started packing siblings together. Without the second check, stale
-    chunk indices from a previous reindex pile up alongside the new ones.
+    *,
+    on_disk: set[str],
+    read: set[str],
+    produced_ids: set[str],
+) -> tuple[int, set[str]]:
+    """Drop the chunks that no longer belong in the index, and only those.
+    Returns (chunks deleted, files on disk not read this run that still
+    have chunks in the index).
+
+    - `on_disk`: rel_source of every corpus file present now, whether or not
+      this run read it. A chunk whose file is gone from disk is deleted.
+    - `read`: the files this run parsed and chunked. For these, a chunk whose
+      id is no longer produced is deleted too, e.g. when a file's chunk count
+      shrinks because the chunker started packing siblings together; without
+      it, stale chunk indices from a previous reindex pile up.
+
+    A file on disk that this run did not read (a parse failure, an empty
+    parse, a file `--limit` left out) keeps the chunks it has (#156): the old
+    content is a better answer source than none, and the run reports it.
     """
     collection = get_chroma_collection(cfg)
     res = collection.get(include=["metadatas"])
     to_delete: list[str] = []
+    kept: set[str] = set()
     for cid, meta in zip(res.get("ids", []), res.get("metadatas", [])):
         if not meta:
             continue
         rs = meta.get("rel_source")
-        if rs not in present_rel_sources:
+        if rs not in on_disk:
             to_delete.append(cid)
-            continue
-        if present_chunk_ids is not None and cid not in present_chunk_ids:
+        elif rs not in read:
+            kept.add(rs)
+        elif cid not in produced_ids:
             to_delete.append(cid)
     if to_delete:
         collection.delete(ids=to_delete)
-    return len(to_delete)
+    return len(to_delete), kept
 
 
 __all__ = [
@@ -189,5 +202,5 @@ __all__ = [
     "token_count_fn",
     "get_chroma_collection",
     "upsert_chunks",
-    "delete_missing_sources",
+    "delete_stale_chunks",
 ]

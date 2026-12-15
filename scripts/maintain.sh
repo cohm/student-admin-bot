@@ -45,7 +45,7 @@
 # EXIT CODES
 #   0  green
 #   2  warnings (churn, a new recall miss, gate wobble, a study-plan cache
-#      gap) — look, don't panic
+#      gap, a corpus file the reindex could not read) — look, don't panic
 #   3  recall@5 fell — the index lost something it used to find
 #   1  the run itself failed (scrape, reindex, docker, lock held)
 #
@@ -316,6 +316,18 @@ REINDEX_S=$(( $(date +%s) - t0 ))
 # The summary line is `upserted=N deleted=M collection_size=K`.
 REINDEX_SUMMARY="$(grep -Eo 'upserted=[0-9]+ deleted=[0-9]+ collection_size=[0-9]+' \
   "$REINDEX_LOG" | tail -1 || true)"
+# Files the reindex could not read keep their chunks from the last run (#156)
+# rather than vanishing from the index; that is safe for a week, but someone
+# should look. A file that always parses empty and has no chunks counts in
+# neither number, so it does not warn every week.
+PARSE_NOTE=""
+PARSE_COUNTS="$(grep -Eo 'parse_failed=[0-9]+ kept_unparsed=[0-9]+' "$REINDEX_LOG" \
+  | tail -1 || true)"
+if [[ "$PARSE_COUNTS" =~ parse_failed=([0-9]+)\ kept_unparsed=([0-9]+) ]] \
+   && (( BASH_REMATCH[1] + BASH_REMATCH[2] > 0 )); then
+  PARSE_NOTE="${BASH_REMATCH[1]} corpus file(s) failed to parse; ${BASH_REMATCH[2]} unread file(s) kept their chunks from an earlier run, which may be outdated. See the \`parse fail\` and \`kept old chunks\` lines in \`$REINDEX_LOG\`."
+  warn "reindex could not read every file ($PARSE_COUNTS)"
+fi
 
 # ---------------------------------------------------------------------------
 # 5. Eval again — a fresh container, so it reads the new index from disk.
@@ -457,6 +469,7 @@ fi
   # Right after the eval's comparison: that judges the index, so it can read
   # green while this is what made the notification a warning.
   [[ -n "$WARM_NOTE" ]] && printf '⚠️ %s\n\n' "$WARM_NOTE"
+  [[ -n "$PARSE_NOTE" ]] && printf '⚠️ %s\n\n' "$PARSE_NOTE"
   [[ -n "$REINDEX_SUMMARY" ]] && printf '`%s`\n\n' "$REINDEX_SUMMARY"
   printf '%s\n' "$TIMINGS"
   [[ -n "$DEADLINE_NOTE" ]] && printf '%s\n' "$DEADLINE_NOTE"
@@ -467,8 +480,9 @@ fi
 } > "$REPORT"
 
 info "report -> $REPORT"
-# After the report: warm gaps are a warning, but not a reason to restore the index.
-if [[ -n "$WARM_NOTE" ]] && (( VERDICT == 0 )); then
+# After the report: warm gaps and unread files are a warning, but not a reason
+# to restore the index (an unread file kept its old chunks either way).
+if [[ -n "$WARM_NOTE$PARSE_NOTE" ]] && (( VERDICT == 0 )); then
   VERDICT=2
 fi
 case "$VERDICT" in
