@@ -1860,7 +1860,7 @@ def _studyplan_chunks_from_year_page(
     # If this year's page carries a "behörighetsgivande kurser per
     # masterprogram" block, emit it as a dedicated, high-priority chunk so
     # retrieval doesn't bury it inside the per-Valvillkor course tables.
-    elig_text = _eligibility_text_from_store(store)
+    elig_text = _eligibility_text_from_store(store, year)
     if elig_text:
         title_prefix = programme_name.strip() if programme_name else "Studieplan"
         elig_body = (
@@ -2120,33 +2120,71 @@ def _compressed_application_store(html: str) -> dict | None:
 _ELIGIBILITY_RE = re.compile(r"(?im)beh[öo]righetsgivande\s+kurs(?:er|en)?\b")
 
 
-def _eligibility_text_from_store(store: dict | None) -> str | None:
-    """Return the cleanest behörighetsgivande block text in the SPA store.
+# `studyProgramme` keys that belong to one study year end in "ar<N>"/"Ar<N>":
+# kurslistaar3, arskursinformationAr3, infoVvkurserAr3.
+_STUDY_PROGRAMME_YEAR_KEY_RE = re.compile(r"ar([1-9])$", re.IGNORECASE)
 
-    Walks every string field, picks the longest one matching the regex (the
-    longer form usually has more master-programme entries), and strips HTML
-    to readable text. Returns None when no block exists.
+
+def _eligibility_text_from_store(store: dict | None, year: int) -> str | None:
+    """Return the behörighetsgivande block for study year `year`, or None.
+
+    Every /arskursN page ships the same store, holding all five years. So the
+    search is limited to what belongs to `year`: its `studyYears` entry and the
+    `studyProgramme` fields suffixed with that year. It used to walk the whole
+    store and take the longest match, which for CTFYS is year 3's: the year-4
+    and year-5 pages then served year 3's courses under their own heading.
+
+    Within the year, the information texts beat the course list
+    (`kurslistaarN`): the list carries the same block, appended after the whole
+    course table under "Kompletterande information", and the table already has
+    its own chunks. Among equals, the longest wins (more master entries).
+    `curriculumInfos` is left out: it duplicates the page year's `studyYears`
+    entry.
     """
     if not isinstance(store, dict):
         return None
-    candidates: list[str] = []
+    candidates: list[tuple[int, str]] = []  # (preference, text); lower wins
 
-    def _walk(node: object) -> None:
+    def _collect(node: object, preference: int) -> None:
         if isinstance(node, dict):
             for v in node.values():
-                _walk(v)
+                _collect(v, preference)
         elif isinstance(node, list):
             for v in node:
-                _walk(v)
+                _collect(v, preference)
         elif isinstance(node, str) and _ELIGIBILITY_RE.search(node):
-            candidates.append(node)
+            candidates.append((preference, node))
 
-    _walk(store)
+    for curriculum in store.get("curriculums") or []:
+        if not isinstance(curriculum, dict):
+            continue
+        for study_year in curriculum.get("studyYears") or []:
+            if isinstance(study_year, dict) and _int_or_zero(study_year.get("yearNumber")) == year:
+                _collect(study_year, 0)
+    study_programme = store.get("studyProgramme")
+    if isinstance(study_programme, dict):
+        for key, value in study_programme.items():
+            m = _STUDY_PROGRAMME_YEAR_KEY_RE.search(str(key))
+            if m and int(m.group(1)) == year:
+                _collect(value, 1 if str(key).lower().startswith("kurslista") else 0)
+
     if not candidates:
         return None
-    candidates.sort(key=len, reverse=True)
-    text = _strip_html_to_text(candidates[0])
+    candidates.sort(key=lambda c: (c[0], -len(c[1])))
+    text = _strip_html_to_text(candidates[0][1])
     return text.strip() or None
+
+
+def _eligibility_years(store: dict | None) -> set[int]:
+    """Study years for which `store` carries a behörighetsgivande block."""
+    return {y for y in range(1, 10) if _eligibility_text_from_store(store, y)}
+
+
+def _int_or_zero(value: object) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
 
 
 def _term_label_sv(term: str) -> str:
@@ -2216,6 +2254,11 @@ def _maybe_emit_fallback_eligibility(
 
     Caps at one successful fallback fetch per call. Failed fetches log and
     move on; we never raise out of this best-effort enrichment.
+
+    The block belongs to one study year (CTFYS: year 3). When a store has it
+    for another year, year N simply has none — that is not a dropped block, so
+    there is nothing to look back for. Checked on the current store (no fetch)
+    and on each prior one (stop after it).
     """
     m = re.search(r"/program/([A-Z]{5})/(\d{5})/arskurs(\d+)/?$", urlsplit(final_url).path)
     if not m:
@@ -2228,6 +2271,8 @@ def _maybe_emit_fallback_eligibility(
     except ValueError:
         return
     store = _compressed_application_store(html)
+    if _eligibility_years(store) - {year}:
+        return
     candidates = _prior_term_year_urls(programme_code, current_term, year, store, limit=3)
     requested_label = _term_label_sv(current_term)
     for prior_url in candidates:
@@ -2244,9 +2289,11 @@ def _maybe_emit_fallback_eligibility(
         if not _is_allowed_url(p_final, cfg, patterns):
             continue
         p_store = _compressed_application_store(p_html)
-        elig_text = _eligibility_text_from_store(p_store)
+        elig_text = _eligibility_text_from_store(p_store, year)
         if not elig_text:
             log.info("eligibility-fallback: no block on %s", p_final)
+            if _eligibility_years(p_store):
+                break  # this cohort has it, for another year: year N never does
             continue
         # Resolve the prior term's label from the URL itself so the citation
         # tells the user exactly which cohort the block came from.
