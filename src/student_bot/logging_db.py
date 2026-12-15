@@ -158,7 +158,20 @@ MIGRATIONS: list[tuple[str, str]] = [
     ("qa_log.shadow_topic_ms", "ALTER TABLE qa_log ADD COLUMN shadow_topic_ms INTEGER"),
     ("qa_log.shadow_topic_model", "ALTER TABLE qa_log ADD COLUMN shadow_topic_model TEXT"),
     ("qa_log.shadow_topic_error", "ALTER TABLE qa_log ADD COLUMN shadow_topic_error TEXT"),
+    # Why a 👎 was given (#177): one of FEEDBACK_REASONS, plus an optional
+    # free-text comment. Web only; Mattermost has reactions and nothing else.
+    # The comment is stored verbatim, like qa_log.question, and is dropped
+    # (the reason kept) when the asker has opted out of logging.
+    ("feedback.reason", "ALTER TABLE feedback ADD COLUMN reason TEXT"),
+    ("feedback.comment", "ALTER TABLE feedback ADD COLUMN comment TEXT"),
 ]
+
+# The reasons a student can pick after a 👎, in the order the web UI shows
+# them. Labels live in i18n.js under `feedback.reason.<code>`.
+FEEDBACK_REASONS: tuple[str, ...] = ("wrong", "incomplete", "misunderstood", "outdated", "other")
+
+# Longest comment the web endpoint accepts.
+FEEDBACK_COMMENT_MAX = 1000
 
 
 def _column_exists(conn, table: str, column: str) -> bool:
@@ -512,11 +525,13 @@ class LogDB:
         user_id: str,
         sentiment: str,
         emoji: str,
-    ) -> None:
+    ) -> int:
+        """Insert one feedback row and return its id (the web UI attaches a
+        reason to it afterwards, see set_feedback_reason)."""
         qa_id = self.lookup_qa_by_bot_post(bot_post_id)
         uid = self.hash_user(user_id)
         with self._lock, self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT INTO feedback(ts, qa_id, bot_post_id, user_id_hash, sentiment, emoji)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -524,6 +539,53 @@ class LogDB:
                 (int(time.time()), qa_id, bot_post_id, uid, sentiment, emoji),
             )
             conn.commit()
+            return int(cur.lastrowid)
+
+    def set_feedback_reason(
+        self,
+        *,
+        feedback_id: int,
+        user_id: str,
+        reason: str,
+        comment: str | None = None,
+    ) -> bool:
+        """Attach a reason (and optional comment) to a 👎 row.
+
+        Only a negative row given by the same user is updated; returns False
+        otherwise. The comment is dropped, and the reason kept, when the
+        person who asked the question has opted out of logging — checked now,
+        not when the answer was logged, so turning logging off after the
+        answer still keeps the text out. An empty comment is stored as NULL.
+        """
+        if reason not in FEEDBACK_REASONS:
+            raise ValueError(f"unknown feedback reason: {reason!r}")
+        uid = self.hash_user(user_id)
+        text = (comment or "").strip() or None
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT f.qa_id, q.user_id_hash
+                FROM feedback f LEFT JOIN qa_log q ON q.id = f.qa_id
+                WHERE f.id = ? AND f.user_id_hash = ? AND f.sentiment = 'negative'
+                """,
+                (feedback_id, uid),
+            ).fetchone()
+            if row is None:
+                return False
+            asker = row[1]
+            if text is not None and (
+                asker is None
+                or conn.execute(
+                    "SELECT 1 FROM logging_opt_out WHERE user_id_hash = ?", (asker,)
+                ).fetchone()
+            ):
+                text = None
+            conn.execute(
+                "UPDATE feedback SET reason = ?, comment = ? WHERE id = ?",
+                (reason, text, feedback_id),
+            )
+            conn.commit()
+        return True
 
     # --- analytics helpers ---
 
@@ -573,6 +635,49 @@ class LogDB:
                 "thumbs_up": r[4] or 0,
                 "thumbs_down": r[5] or 0,
                 "feedback_count": r[6] or 0,
+            }
+            for r in rows
+        ]
+
+    def feedback_reason_counts(self, since_ts: int = 0, channel: str | None = None) -> list[dict]:
+        """👎 rows per reason, most frequent first. `reason` is None for a 👎
+        given without a reason (all of them before #177, and Mattermost)."""
+        ch_sql, ch_params = self._channel_clause(channel)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT f.reason, COUNT(*) AS n
+                FROM feedback f JOIN qa_log q ON q.id = f.qa_id
+                WHERE f.sentiment = 'negative' AND q.ts >= ?{ch_sql}
+                GROUP BY f.reason
+                ORDER BY n DESC, f.reason
+                """,
+                (since_ts, *ch_params),
+            ).fetchall()
+        return [{"reason": r[0], "n": int(r[1])} for r in rows]
+
+    def recent_feedback_comments(self, since_ts: int = 0, limit: int = 50) -> list[dict]:
+        """Latest 👎 comments with their question, newest first. For the
+        operator's CLI only: comments are free text and are not shown on the
+        web /stats page."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT f.qa_id, f.ts, f.reason, f.comment, q.question
+                FROM feedback f LEFT JOIN qa_log q ON q.id = f.qa_id
+                WHERE f.comment IS NOT NULL AND f.ts >= ?
+                ORDER BY f.ts DESC, f.id DESC
+                LIMIT ?
+                """,
+                (since_ts, int(limit)),
+            ).fetchall()
+        return [
+            {
+                "qa_id": r[0],
+                "ts": int(r[1]),
+                "reason": r[2],
+                "comment": r[3],
+                "question": r[4] or "",
             }
             for r in rows
         ]
@@ -902,4 +1007,4 @@ class LogDB:
         return {r[0]: {"n_qa": int(r[1] or 0), "last_ts": int(r[2] or 0)} for r in rows}
 
 
-__all__ = ["LogDB"]
+__all__ = ["FEEDBACK_COMMENT_MAX", "FEEDBACK_REASONS", "LogDB"]

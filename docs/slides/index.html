@@ -835,7 +835,7 @@
       <h1>A self-improving loop</h1>
       <div class="cols-2">
         <div>
-          <p>Every turn &mdash; question, answer, and the 👍 / 👎 reaction &mdash; is recorded in a small SQLite database (for opted-in users).</p>
+          <p>Every turn &mdash; question, answer, and the 👍 / 👎 reaction, with the reason picked after a 👎 &mdash; is recorded in a small SQLite database (for opted-in users).</p>
           <ul>
             <li class="fragment fade-in">Periodically a developer inspects the log for questions the bot handled <span class="kthhl">poorly</span> &mdash; refusals that shouldn't have been, thumbs-down, recurring gaps.</li>
             <li class="fragment fade-in">That points to concrete fixes: <strong>new source documents</strong> for the corpus, or <strong>new routing / jargon logic</strong> for the queries.</li>
@@ -1011,7 +1011,7 @@ Always cite sources inline using the format [Doc title · Section].
         <li>A quick second Gemma call labels the row; result written to <code>qa_log.topic</code> + <code>topic_confidence</code></li>
         <li>Edits to <code>topics.yaml</code> only affect new classifications &mdash; old rows keep their previous label until reclassified</li>
       </ul>
-      <p style="margin-top: 0.4em;">Used by <code>student-bot-stats</code> for per-topic counts, latency, and 👍 / 👎 ratios.</p>
+      <p style="margin-top: 0.4em;">Used by <code>student-bot-stats</code> for per-topic counts, latency, 👍 / 👎 ratios, and the reasons given for 👎.</p>
     </section>
 
     <section>

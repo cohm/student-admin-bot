@@ -55,7 +55,7 @@ from student_bot.bot.web_retrieval import (
 )
 from student_bot.config import Config, get_config
 from student_bot.jargon import Jargon, _nfc_lower, _read_json, _write_json
-from student_bot.logging_db import LogDB
+from student_bot.logging_db import FEEDBACK_COMMENT_MAX, FEEDBACK_REASONS, LogDB
 from student_bot.version import get_version
 from student_bot.web.auth import list_usernames, require_access
 from student_bot.web.md_render import render_file
@@ -256,6 +256,12 @@ class ChatRequest(BaseModel):
 class FeedbackRequest(BaseModel):
     qa_id: int
     sentiment: str  # "positive" | "negative"
+
+
+class FeedbackReasonRequest(BaseModel):
+    feedback_id: int
+    reason: str  # one of FEEDBACK_REASONS
+    comment: str = ""
 
 
 class ResetRequest(BaseModel):
@@ -505,12 +511,30 @@ def create_app(cfg: Config | None = None) -> FastAPI:
                 conn.commit()
             else:
                 bot_post_id = row[0]
-        db.record_feedback(
+        feedback_id = db.record_feedback(
             bot_post_id=bot_post_id,
             user_id=ctx.user or "web",
             sentiment=payload.sentiment,
             emoji=("+1" if payload.sentiment == "positive" else "-1"),
         )
+        return {"ok": True, "feedback_id": feedback_id}
+
+    @app.post(_join_base(base_path, "/api/feedback/reason"))
+    def feedback_reason(request: Request, payload: FeedbackReasonRequest):
+        """Why a 👎 was given (#177). Updates the row /api/feedback returned;
+        the same user id is used, so only its giver can change it."""
+        ctx = require_access(request, cfg)
+        if payload.reason not in FEEDBACK_REASONS:
+            raise HTTPException(400, "bad reason")
+        if len(payload.comment) > FEEDBACK_COMMENT_MAX:
+            raise HTTPException(400, "comment too long")
+        if not db.set_feedback_reason(
+            feedback_id=payload.feedback_id,
+            user_id=ctx.user or "web",
+            reason=payload.reason,
+            comment=payload.comment,
+        ):
+            raise HTTPException(404, "feedback not found")
         return {"ok": True}
 
     @app.get(_join_base(base_path, "/api/admin/recent"))
@@ -1059,7 +1083,7 @@ _HEADER_HTML = """\
 # Loaded into <head> on every server-rendered page, before notice.js, so
 # data-i18n attributes are translated before any other scripts run.
 _NOTICE_SCRIPT = (
-    '<script src="{static_prefix}/i18n.js?v=46"></script>'
+    '<script src="{static_prefix}/i18n.js?v=47"></script>'
     '<script src="{static_prefix}/notice.js?v=33" defer></script>'
 )
 
@@ -1097,7 +1121,7 @@ def _about_page(cfg: Config, base_path: str = "") -> HTMLResponse:
     )
     body = f"""
 <!doctype html><html lang="sv"><head><meta charset="utf-8"><title>student-bot</title>
-<link rel="stylesheet" href="{static_prefix}/style.css?v=46">{_FAVICON_LINKS.format(static_prefix=static_prefix)}{_NOTICE_SCRIPT.format(static_prefix=static_prefix)}</head>
+<link rel="stylesheet" href="{static_prefix}/style.css?v=47">{_FAVICON_LINKS.format(static_prefix=static_prefix)}{_NOTICE_SCRIPT.format(static_prefix=static_prefix)}</head>
 <body>{_HEADER_HTML.format(tagline_html="", static_prefix=static_prefix, home=home, branding_html=_branding_logo_html(cfg, static_prefix))}<main>{_notice_html(cfg)}<div class="card">
 <h2 data-i18n="about.h2.what"></h2>
 <p data-i18n="about.what.body"></p>
@@ -1141,7 +1165,7 @@ def _glossary_page(cfg: Config, base_path: str = "") -> HTMLResponse:
     )
     body = f"""
 <!doctype html><html lang="sv"><head><meta charset="utf-8"><title>student-bot</title>
-<link rel="stylesheet" href="{static_prefix}/style.css?v=46">{_FAVICON_LINKS.format(static_prefix=static_prefix)}{_NOTICE_SCRIPT.format(static_prefix=static_prefix)}</head>
+<link rel="stylesheet" href="{static_prefix}/style.css?v=47">{_FAVICON_LINKS.format(static_prefix=static_prefix)}{_NOTICE_SCRIPT.format(static_prefix=static_prefix)}</head>
 <body>{_HEADER_HTML.format(tagline_html='<p class="tagline" data-i18n="glossary.tagline"></p>', static_prefix=static_prefix, home=home, branding_html=_branding_logo_html(cfg, static_prefix))}
 <main>{_notice_html(cfg)}<div class="card">
 <table border="1" cellpadding="6" cellspacing="0" style="width:100%; border-collapse: collapse;">
@@ -1252,7 +1276,7 @@ def _md_doc_page(cfg: Config, docs_dir: Path, rel_source: str, base_path: str = 
 
     body = f"""
 <!doctype html><html lang="sv"><head><meta charset="utf-8"><title>{_h(doc.title)}</title>
-<link rel="stylesheet" href="{static_prefix}/style.css?v=46">{_FAVICON_LINKS.format(static_prefix=static_prefix)}{_NOTICE_SCRIPT.format(static_prefix=static_prefix)}</head>
+<link rel="stylesheet" href="{static_prefix}/style.css?v=47">{_FAVICON_LINKS.format(static_prefix=static_prefix)}{_NOTICE_SCRIPT.format(static_prefix=static_prefix)}</head>
 <body>{_HEADER_HTML.format(tagline_html="", static_prefix=static_prefix, home=home, branding_html=_branding_logo_html(cfg, static_prefix))}
 <main><div class="card md-doc">
 <nav class="md-nav">
@@ -1458,6 +1482,24 @@ def _stats_page(
     else:
         topic_rows = '<tr><td colspan="6" class="text" data-i18n="stats.empty"></td></tr>'
 
+    # Why answers got a 👎 (#177). Counts only: the free-text comments are
+    # for the operator's CLI (`student-bot-stats --comments`), not this page.
+    reason_counts = db.feedback_reason_counts(channel=channel)
+    if reason_counts:
+        reason_rows = "".join(
+            '<tr><td class="text" data-i18n="{key}"></td><td class="num">{n}</td></tr>'.format(
+                key=(
+                    f"feedback.reason.{r['reason']}"
+                    if r["reason"] in FEEDBACK_REASONS
+                    else "stats.reasons.none"
+                ),
+                n=r["n"],
+            )
+            for r in reason_counts
+        )
+    else:
+        reason_rows = '<tr><td colspan="2" class="text" data-i18n="stats.empty"></td></tr>'
+
     def _ch_link(value: str) -> str:
         href = stats_path if value == "all" else f"{stats_path}?ch={value}"
         active = " active" if channel == value else ""
@@ -1601,7 +1643,7 @@ def _stats_page(
 
     body = f"""
 <!doctype html><html lang="sv"><head><meta charset="utf-8"><title>student-bot</title>
-<link rel="stylesheet" href="{static_prefix}/style.css?v=46">{_FAVICON_LINKS.format(static_prefix=static_prefix)}{_NOTICE_SCRIPT.format(static_prefix=static_prefix)}</head>
+<link rel="stylesheet" href="{static_prefix}/style.css?v=47">{_FAVICON_LINKS.format(static_prefix=static_prefix)}{_NOTICE_SCRIPT.format(static_prefix=static_prefix)}</head>
 <body>{_HEADER_HTML.format(tagline_html="", static_prefix=static_prefix, home=home, branding_html=_branding_logo_html(cfg, static_prefix))}<main>{_notice_html(cfg)}<div class="card stats-card" data-channel="{channel}" data-is-admin="{1 if is_admin else 0}">
 <h1 data-i18n="stats.title"></h1>
 {channel_switch_html}
@@ -1707,6 +1749,16 @@ def _stats_page(
       <th class="num">👎</th>
     </tr></thead>
     <tbody>{topic_rows}</tbody>
+  </table>
+</section>
+<section class="stats-reasons">
+  <h2 data-i18n="stats.reasons.title"></h2>
+  <table class="stats-table stats-reasons-table">
+    <thead><tr>
+      <th class="text" data-i18n="stats.th.reason"></th>
+      <th class="num">👎</th>
+    </tr></thead>
+    <tbody>{reason_rows}</tbody>
   </table>
 </section>
 

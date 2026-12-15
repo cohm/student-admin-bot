@@ -958,8 +958,10 @@ function decorateBot(botMsg, meta) {
     up.className = "up"; up.textContent = "👍";
     const down = document.createElement("button");
     down.className = "down"; down.textContent = "👎";
+    let reasons = null; // the "why?" row shown after a 👎 (#177)
     const send = (sentiment, btn) => {
-      fetch("api/feedback", {
+      const already = btn.classList.contains("active");
+      const req = fetch("api/feedback", {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
@@ -969,6 +971,20 @@ function decorateBot(botMsg, meta) {
       down.classList.remove("active");
       btn.classList.add("active");
       if (botMsg.entry) botMsg.entry.reaction = sentiment;
+      if (sentiment !== "negative") {
+        if (reasons) { reasons.remove(); reasons = null; }
+        return;
+      }
+      if (already && reasons) return;
+      req
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data || !data.feedback_id || !down.classList.contains("active")) return;
+          if (reasons) reasons.remove();
+          reasons = buildFeedbackReasons(data.feedback_id);
+          actions.after(reasons);
+        })
+        .catch(() => {});
     };
     up.addEventListener("click", () => send("positive", up));
     down.addEventListener("click", () => send("negative", down));
@@ -991,6 +1007,95 @@ function decorateBot(botMsg, meta) {
     actions.appendChild(dbg);
     botMsg.wrap.appendChild(actions);
   }
+}
+
+// Reasons a student can give after a 👎 (#177). Must match FEEDBACK_REASONS
+// in logging_db.py; labels are i18n keys `feedback.reason.<code>`.
+const FEEDBACK_REASONS = ["wrong", "incomplete", "misunderstood", "outdated", "other"];
+
+// The row under a 👎'd answer: one click on a reason is enough; the comment
+// is optional and offered only while logging is on (the server drops it for
+// opted-out askers anyway). Labels use data-i18n so a language switch
+// retranslates them.
+function buildFeedbackReasons(feedbackId) {
+  const row = document.createElement("div");
+  row.className = "feedback-reasons";
+  const prompt = document.createElement("span");
+  prompt.className = "feedback-reasons-prompt";
+  prompt.setAttribute("data-i18n", "feedback.reason.prompt");
+  row.appendChild(prompt);
+
+  let chosen = "";
+  const post = (reason, comment) =>
+    fetch("api/feedback/reason", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ feedback_id: feedbackId, reason, comment: comment || "" }),
+    }).then((r) => r.ok);
+
+  const chips = document.createElement("div");
+  chips.className = "feedback-reason-chips";
+  for (const code of FEEDBACK_REASONS) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "feedback-reason";
+    chip.dataset.reason = code;
+    chip.setAttribute("data-i18n", `feedback.reason.${code}`);
+    chip.addEventListener("click", () => {
+      chosen = code;
+      chips.querySelectorAll(".feedback-reason").forEach((c) => {
+        const on = c === chip;
+        c.classList.toggle("active", on);
+        c.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+      post(code, "");
+    });
+    chips.appendChild(chip);
+  }
+  row.appendChild(chips);
+
+  if (!state.optOut) {
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "feedback-comment-open link-btn";
+    open.setAttribute("data-i18n", "feedback.comment.open");
+    const box = document.createElement("div");
+    box.className = "feedback-comment hidden";
+    const ta = document.createElement("textarea");
+    ta.rows = 2;
+    ta.maxLength = 1000;
+    ta.setAttribute("data-i18n-placeholder", "feedback.comment.placeholder");
+    ta.setAttribute("data-i18n-aria", "feedback.comment.placeholder");
+    const sendBtn = document.createElement("button");
+    sendBtn.type = "button";
+    sendBtn.className = "feedback-comment-send";
+    sendBtn.setAttribute("data-i18n", "feedback.comment.send");
+    sendBtn.addEventListener("click", () => {
+      const text = ta.value.trim();
+      if (!text) return;
+      sendBtn.disabled = true;
+      post(chosen || "other", text).then((ok) => {
+        if (!ok) { sendBtn.disabled = false; return; }
+        const thanks = document.createElement("span");
+        thanks.className = "feedback-thanks";
+        thanks.setAttribute("data-i18n", "feedback.thanks");
+        box.replaceWith(thanks);
+        if (window.applyI18n) window.applyI18n(row);
+      }).catch(() => { sendBtn.disabled = false; });
+    });
+    open.addEventListener("click", () => {
+      box.classList.remove("hidden");
+      open.remove();
+      ta.focus();
+    });
+    box.appendChild(ta);
+    box.appendChild(sendBtn);
+    row.appendChild(open);
+    row.appendChild(box);
+  }
+  if (window.applyI18n) window.applyI18n(row);
+  return row;
 }
 
 function mergeSources(...lists) {

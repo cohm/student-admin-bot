@@ -52,7 +52,7 @@ Concrete components, file by file:
 | `src/student_bot/bot/topics.py` | Zero-shot topic classifier (post-hoc, never on the user's path) |
 | `src/student_bot/bot/memory.py` | Per-thread short-term conversation buffer (12 turns × 30 min TTL) |
 | `src/student_bot/bot/pipeline.py` | Full RAG flow + interactive CLI |
-| `src/student_bot/bot/mattermost_client.py` | Websocket bot with reconnect, threading, GDPR notice, `!privacy`, reactions |
+| `src/student_bot/bot/mattermost_client.py` | Websocket bot with reconnect, threading, GDPR notice, `!logging`, reactions |
 | `src/student_bot/logging_db.py` | SQLite schema: qa_log (incl. `shadow_topic*` from the System One ghost mode), feedback, disclosed, opt-out, anon counter |
 | `src/student_bot/web/app.py` | FastAPI: chat + corpus file server + stats + auth |
 | `src/student_bot/web/auth.py` | Capability-URL token + HTTP Basic (scrypt password hashing) |
@@ -311,7 +311,7 @@ internalise them through repeated, lightweight exposure.
 | **1. Verify the source.** | Every answered question ends with a "Källor / Sources" block linking to the PDF page or HTML section. Citations also appear inline in the body, e.g. `[Riktlinje om… · §3]`. The web UI's onboarding card opens with a yellow caveat box reminding the user to click them. |
 | **2. Fluency ≠ correctness.** | Each answer carries a small confidence badge (Hög / Medel / Låg) derived from the gate's top-1 reranker score — visible proof that the bot's *certainty* is decoupled from how *fluent* the reply sounds. |
 | **3. The bot has limits.** | Refusals say *why* (`top1<-0.5`, `rate_limited`, `input_too_long`, …) and always point to the study counselor. The `/about` page lists exactly which corpus the bot is grounded on. Runtime web fetch is limited to strict KTH allowlist patterns when enabled. |
-| **4. You're being logged — and you can opt out.** | First DM and first web visit show a GDPR notice that mentions the opt-out. The Mattermost bot recognises `!privacy off / on / status`; the web UI has a checkbox in onboarding. Opted-out users still bump an anonymous hourly counter so the operator sees volume without content. |
+| **4. You're being logged — and you can opt out.** | First DM and first web visit show a GDPR notice that mentions the opt-out. The Mattermost bot recognises `!logging off / on / status` (`!privacy` still works as an older alias); the web UI has a checkbox in onboarding. Opted-out users still bump an anonymous hourly counter so the operator sees volume without content. |
 | **5. Augmentation, not replacement.** | A small *literacy footer* appears under each answer; the pool of footers rotates, so each interaction reinforces a slightly different concept. The counselor is mentioned in every refusal. |
 
 If you change the wording, edit:
@@ -330,11 +330,18 @@ If you change the wording, edit:
 - Default: questions, answers, retrieval scores, and topic classifications
   are logged.
 - Per-user opt-out:
-  - Mattermost: `!privacy off` (and `!privacy on`, `!privacy status`)
+  - Mattermost: `!logging off` (and `!logging on`, `!logging status`);
+    `!privacy` is accepted as an older alias
   - Web UI: checkbox on onboarding (also writes to the same `logging_opt_out`
     table)
 - Opted-out traffic is not stored, but a coarse hourly counter (lang, gate
   pass) is incremented in `anon_counter` so operators can still see volume.
+- After a 👎 in the web UI, a student can pick a reason (wrong, incomplete,
+  misunderstood, outdated, other) and add a comment. Both go into
+  `feedback.reason` / `feedback.comment`. The comment is stored verbatim,
+  like questions (nothing redacts either), and is dropped, the reason kept,
+  when the asker has opted out. `/stats` shows only the counts per reason;
+  the comments are read with `student-bot-stats --comments` on the host.
 - Disclosure happens once per user: first DM, first web visit. Tracked in
   the `disclosed` table.
 
