@@ -36,7 +36,10 @@ from student_bot.ingest.parse import iter_corpus, parse_file, rel_source_of
 @click.option("--limit", type=int, default=None, help="Process at most N files.")
 def main(dry_run: bool, limit: int | None):
     cfg = get_config()
-    console = Console()
+    # No wrapping: rich breaks lines at 80 columns when not on a terminal,
+    # which split file paths in `parse fail` / `kept old chunks` lines across
+    # two lines of the log maintain.sh points to (and broke a test in CI).
+    console = Console(soft_wrap=True)
     docs_root = cfg.absolute(cfg.paths.docs_dir).resolve()
     if not docs_root.exists():
         console.print(f"[red]docs_dir does not exist: {docs_root}[/red]")

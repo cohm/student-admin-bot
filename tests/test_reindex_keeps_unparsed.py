@@ -86,8 +86,10 @@ def test_a_file_that_fails_to_parse_keeps_its_chunks(cfg, indexed, monkeypatch):
     result = run()
     assert result.exit_code == 0
     assert index(cfg) == indexed
-    assert "parse_failed=1 kept_unparsed=1" in result.output
-    assert "kept old chunks" in result.output and "b.md" in result.output
+    lines = result.output.splitlines()
+    assert "parse_failed=1 kept_unparsed=1" in lines
+    assert "kept old chunks b.md" in lines
+    assert "parse fail b.md: parser broke" in lines
 
 
 def test_a_broken_pdf_is_reported_and_nothing_else_is_touched(cfg, indexed):
@@ -95,7 +97,7 @@ def test_a_broken_pdf_is_reported_and_nothing_else_is_touched(cfg, indexed):
     result = run()
     assert result.exit_code == 0
     assert index(cfg) == indexed
-    assert "parse fail" in result.output and "rules.pdf" in result.output
+    assert any(line.startswith("parse fail rules.pdf: ") for line in result.output.splitlines())
     # New and broken: nothing of it was in the index, so nothing was kept.
     assert "parse_failed=1 kept_unparsed=0" in result.output
 
@@ -139,7 +141,9 @@ def test_an_empty_corpus_exits_without_touching_the_index(cfg, indexed):
         p.unlink()
     result = run()
     assert result.exit_code == 1
-    assert "nothing written" in result.output
+    assert f"no corpus files under {cfg.paths.docs_dir}; nothing written" in (
+        result.output.splitlines()
+    )
     assert index(cfg) == indexed
 
 
