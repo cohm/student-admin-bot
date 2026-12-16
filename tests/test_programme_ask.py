@@ -21,6 +21,9 @@ Q = "Jag klarade inte tentan i differentialekvationer, kan jag fortfarande läsa
 ASK_SV = "Vilket program läser du?"
 
 
+# Before any fixture replaces it.
+_REAL_CACHED_COURSE_NAMES = course_resolver.cached_course_names
+
 NAMES = frozenset(
     {"Reglerteknik, allmän kurs", "Differentialekvationer och transformmetoder", "Finansiering"}
 )
@@ -263,6 +266,50 @@ def test_course_names_come_from_the_cached_study_plans(tmp_path, monkeypatch):
     assert course_resolver.cached_course_names(cfg) == {"Reglerteknik, allmän kurs"}
     assert course_resolver.question_names_a_course(cfg, "Vad kräver kursen reglerteknik?")
     assert not course_resolver.question_names_a_course(cfg, "Hur anmäler jag mig till tentamen?")
+
+
+def _cache_with_names(tmp_path):
+    from student_bot.bot.web_cache import WebCache
+
+    cfg = get_config().model_copy(deep=True)
+    cfg.dynamic_web.cache_db = str(tmp_path / "web_cache.sqlite")
+    with WebCache(cfg)._connect() as conn:
+        conn.execute(
+            "INSERT INTO web_cache (url, title, content, fetched_at) VALUES (?, '', ?, 0)",
+            (
+                "https://www.kth.se/student/kurser/program/CTFYS/20242/arskurs3#study-plan",
+                '[{"code": "EL1000", "name": "Reglerteknik, allmän kurs"}]',
+            ),
+        )
+    return cfg
+
+
+def test_with_the_study_plan_cache_off_no_names_are_read(tmp_path, monkeypatch):
+    """Nothing refreshes the names then, so the last ones written would stay
+    in use for good (#164). Off behaves like before the first warm."""
+    cfg = _cache_with_names(tmp_path)
+    cfg.study_plan_cache.enabled = False
+    monkeypatch.setattr(course_resolver, "_cached_names", None)
+    assert course_resolver.cached_course_names(cfg) == frozenset()
+    assert not course_resolver.question_names_a_course(cfg, "Vad kräver kursen reglerteknik?")
+    # Not even names an earlier call kept in memory.
+    cfg.study_plan_cache.enabled = True
+    assert course_resolver.cached_course_names(cfg) == {"Reglerteknik, allmän kurs"}
+    cfg.study_plan_cache.enabled = False
+    assert course_resolver.cached_course_names(cfg) == frozenset()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_with_the_study_plan_cache_off_the_programme_is_not_asked(
+    empty_corpus, tmp_path, monkeypatch, enabled
+):
+    """A whole turn, reading the names from a real cache instead of `NAMES`."""
+    cfg = _cache_with_names(tmp_path)
+    cfg.study_plan_cache.enabled = enabled
+    monkeypatch.setattr(course_resolver, "cached_course_names", _REAL_CACHED_COURSE_NAMES)
+    monkeypatch.setattr(course_resolver, "_cached_names", None)
+    result = answer(Q, cfg=cfg, channel="cli")
+    assert (result.gate.reason == "programme_clarification") is enabled
 
 
 def test_an_unreadable_cache_is_not_remembered(tmp_path, monkeypatch):
