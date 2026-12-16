@@ -440,6 +440,16 @@ class AnswerResult:
     # another term can say so. Never persisted; `remember_turn` keeps the
     # question pending instead, and a reply stating the round asks it again.
     defaulted_admission_term: str | None = None
+    # For qa_log (#165): the round the study plan was picked by (a term, a
+    # year, or the assumed term), where it came from — "stated", "picker",
+    # "memory", "assumed" or None — and whether this turn is a reply stating
+    # the round to an answer that assumed it. Set by `answer`.
+    admission_term_used: str | None = None
+    admission_term_source: str | None = None
+    assumed_round_reply: bool = False
+    # The router's view of the source ("stated", "prior", "assumed"), before
+    # `answer` tells a picker apart from an earlier typed round.
+    admission_router_source: str | None = None
     # UX-honesty signals plumbed up from `ConversationMemory`. The web UI
     # shows a small notice for each. `history_truncated` is sticky for the
     # session (ring-buffer evicted at least one turn); `session_expired`
@@ -475,6 +485,7 @@ def turn_priors(memory: ConversationMemory, user_id: str, root_id: str) -> dict[
         "program_prior": memory.get_program_code(user_id, root_id),
         "admission_term_prior": term,
         "admission_year_prefix_prior": year,
+        "admission_source_prior": memory.get_admission_source(user_id, root_id),
         "pending_question_prior": memory.get_pending_question(user_id, root_id),
         "pending_defaulted_prior": memory.pending_is_defaulted(user_id, root_id),
     }
@@ -511,6 +522,9 @@ def remember_turn(
             exact_term=result.admission_term,
             year_prefix=result.admission_year_prefix,
             replace=True,
+            # A round the picker supplied stays the picker's; anything else
+            # that reaches memory was typed, this turn or earlier.
+            source="picker" if result.admission_term_source == "picker" else "stated",
         )
     result.history_truncated = memory.history_truncated(user_id, root_id)
 
@@ -969,7 +983,61 @@ def _emit_jargon_prefix(jargon_note: str, on_jargon_prefix, on_token) -> None:
         on_token(payload)
 
 
+def _assumed_round_reply(
+    question: str, pending_question_prior: str | None, pending_defaulted_prior: bool
+) -> bool:
+    """The last answer assumed an admission round and said so, and this message
+    only states a round: it asks that question again for the stated round."""
+    return bool(
+        pending_question_prior and pending_defaulted_prior and admission_round_only_hints(question)
+    )
+
+
+def _turn_admission_source(
+    router_source: str | None, *, year_picker_reply: bool, admission_source_prior: str | None
+) -> str | None:
+    """The qa_log source of this turn's admission round (#165). The router
+    only knows "stated" (this message) and "prior" (memory); the picker's
+    year reaches it through either, so tell them apart here."""
+    if router_source == "stated":
+        return "picker" if year_picker_reply else "stated"
+    if router_source == "prior":
+        return "picker" if admission_source_prior == "picker" else "memory"
+    return router_source  # "assumed" or None
+
+
 def answer(
+    question: str,
+    *args,
+    year_picker_reply: bool = False,
+    admission_source_prior: str | None = None,
+    **kwargs,
+) -> AnswerResult:
+    """Answer one turn. See `_answer` for the parameters; this adds what qa_log
+    records about the admission round (#165), on every return path.
+
+    `year_picker_reply`: the web client sent this message because the student
+    picked a year in the dropdown in answer to the bot. `admission_source_prior`:
+    where the round held in memory came from (`turn_priors`)."""
+    result = _answer(question, *args, **kwargs)
+    result.assumed_round_reply = _assumed_round_reply(
+        question,
+        kwargs.get("pending_question_prior"),
+        kwargs.get("pending_defaulted_prior", False),
+    )
+    result.admission_term_source = _turn_admission_source(
+        result.admission_router_source,
+        year_picker_reply=year_picker_reply,
+        admission_source_prior=admission_source_prior,
+    )
+    if result.admission_term_source:
+        result.admission_term_used = (
+            result.defaulted_admission_term or result.admission_term or result.admission_year_prefix
+        )
+    return result
+
+
+def _answer(
     question: str,
     history: list[dict] | None = None,
     cfg: Config | None = None,
@@ -1025,8 +1093,8 @@ def answer(
     # The last answer assumed an admission round and said so: a reply that only
     # states the round asks that question again, in place of the assumed answer.
     # Anything more is a new question, which may itself name a term.
-    defaulted_reply = bool(
-        pending_question_prior and pending_defaulted_prior and admission_round_only_hints(question)
+    defaulted_reply = _assumed_round_reply(
+        question, pending_question_prior, pending_defaulted_prior
     )
     # Only right after a real clarification: the text detectors behind the merge
     # also match an ordinary answer that mentions "antagningsomgång".
@@ -1109,6 +1177,7 @@ def answer(
         web_result.applied_admission_year_prefix if routed_programme else None
     )
     defaulted_admission_term = web_result.defaulted_admission_term if routed_programme else None
+    router_source = web_result.admission_term_source if routed_programme else None
     # Only what earlier turns established: the current message speaks for
     # itself, and a single-turn question gets the same prompt as before.
     facts = _conversation_facts(
@@ -1513,6 +1582,9 @@ def answer(
     )
     if not (answered and term_in_context) or corpus_answer:
         defaulted_admission_term = None
+        # The answer does not rest on the assumed round, and says nothing of it.
+        if router_source == "assumed":
+            router_source = None
     term_note = _defaulted_term_note(lang, defaulted_admission_term, channel)
     numbered_body += term_note
     if on_token and term_note:
@@ -1586,6 +1658,7 @@ def answer(
         admission_term=applied_admission_term,
         admission_year_prefix=applied_admission_year_prefix,
         defaulted_admission_term=defaulted_admission_term,
+        admission_router_source=router_source,
         merged_question=merged_question,
         chroma_ms=retrieval.chroma_ms,
         rerank_ms=retrieval.rerank_ms,

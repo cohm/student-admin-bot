@@ -89,7 +89,8 @@ const state = { pendingKind: "", pickProgram: store.pick_program || "", pickYear
   emptied: { program: false, year: false } };
 state.pickYear = restorePick(pickYearEl, "pick_year");
 const sent = []; // [question, picker fields] per sendQuestion
-function sendQuestion(q) { sent.push([q, pickerPayload()]); }
+const sentOpts = []; // the options passed with each, e.g. yearPickerReply (#165)
+function sendQuestion(q, opts) { sent.push([q, pickerPayload()]); sentOpts.push(opts || {}); }
 const shown = () => ({ program: pickProgramEl.value, category: pickCategoryEl.value,
   year: pickYearEl.value, state: state.pickProgram, stateYear: state.pickYear });
 """
@@ -103,7 +104,8 @@ def _run(scenario: str, stored: dict | None = None) -> dict:
         + "\nsetProgram(state.pickProgram);\n"
         + "const out = {};\n"
         + scenario
-        + "\nout.sent = sent; out.store = store; out.pendingKind = state.pendingKind;"
+        + "\nout.sent = sent; out.sentOpts = sentOpts; out.store = store;"
+        + "\nout.pendingKind = state.pendingKind;"
         + "\nprocess.stdout.write(JSON.stringify(out));"
     )
     done = subprocess.run(
@@ -124,6 +126,20 @@ def test_the_picked_year_is_sent_once_as_the_reply():
     out = _run('state.pendingKind = "year"; pickYearEl.choose("2023"); pickYearEl.choose("2025");')
     assert out["sent"] == [["2023", {"program_code": None, "admission_year": "2023"}]]
     assert out["pendingKind"] == ""
+
+
+@needs_node
+def test_only_a_year_pick_is_marked_as_coming_from_the_year_picker():
+    """qa_log records where the round came from (#165). A programme reply
+    must not be marked: a round in the waiting question would then count as
+    the picker's."""
+    year = _run('state.pendingKind = "year"; pickYearEl.choose("2023");')
+    assert year["sentOpts"] == [{"yearPickerReply": True}]
+    programme = _run(
+        'state.pendingKind = "programme"; pickCategoryEl.choose("civ");'
+        'pickProgramEl.choose("CTFYS");'
+    )
+    assert programme["sentOpts"] == [{"yearPickerReply": False}]
 
 
 @needs_node

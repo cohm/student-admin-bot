@@ -660,6 +660,11 @@ class WebFetchResult:
     # with several (`dynamic_web.default_newest_term`). Kept apart from
     # `applied_admission_term` so memory never holds a term nobody stated.
     defaulted_admission_term: str | None = None
+    # Where the round the study plan was picked by came from (#165): "stated"
+    # (this turn's text, or its reply to a clarification), "prior" (an earlier
+    # turn or the picker, via memory), "assumed" (`defaulted_admission_term`),
+    # or None when no round was involved.
+    admission_term_source: str | None = None
 
 
 def _compiled_patterns(cfg: Config) -> list[re.Pattern[str]]:
@@ -3089,6 +3094,7 @@ def maybe_fetch_dynamic_web(
     log.info("dynamic-web: targets=%s", targets)
 
     hints = admission_hints_override or parse_program_admission_hints(question)
+    hints_origin: str | None = "stated" if hints else None
     # Fall back to a persisted admission hint when this turn doesn't carry
     # one. A user who clarified "HT2024" three turns ago shouldn't have to
     # repeat it on every follow-up. The prior is only used when this turn's
@@ -3096,8 +3102,10 @@ def maybe_fetch_dynamic_web(
     if not hints:
         if admission_term_prior:
             hints = AdmissionHints(exact_term=admission_term_prior)
+            hints_origin = "prior"
         elif admission_year_prefix_prior:
             hints = AdmissionHints(year_prefix=admission_year_prefix_prior)
+            hints_origin = "prior"
     year_level = _parse_programme_year_level(question)
 
     # When the question's wording matches more than one program code, decide
@@ -3330,15 +3338,25 @@ def maybe_fetch_dynamic_web(
                 missing_kth_course=_bilingual_missing_kth_course_message(invalid_course_codes)
             )
         return None
+    # A year and season that singled out a round are saved as that exact
+    # term, so a follow-up stays on it.
+    applied_term = hints.exact_term or stated_admission_term
+    applied_year = None if stated_admission_term else hints.year_prefix
+    if defaulted_admission_term:
+        # Includes a year with several rounds: the year was given, the round was not.
+        term_source = "assumed"
+    elif applied_term or applied_year:
+        term_source = hints_origin
+    else:
+        term_source = None
     return WebFetchResult(
         chunks=chunks,
         source_urls=source_urls,
         used_stale_cache=used_stale,
         stale_age_days=stale_days,
         resolved_program_code=resolved_program_code,
-        # A year and season that singled out a round are saved as that exact
-        # term, so a follow-up stays on it.
-        applied_admission_term=hints.exact_term or stated_admission_term,
-        applied_admission_year_prefix=None if stated_admission_term else hints.year_prefix,
+        applied_admission_term=applied_term,
+        applied_admission_year_prefix=applied_year,
         defaulted_admission_term=defaulted_admission_term,
+        admission_term_source=term_source,
     )

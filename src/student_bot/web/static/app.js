@@ -299,7 +299,9 @@ function pickYear(year) {
 function answerPending(kind, value) {
   if (!value || state.pendingKind !== kind || el("#send").disabled) return;
   state.pendingKind = "";
-  sendQuestion(value);
+  // Tells the server this round came from the year picker, not the keyboard:
+  // only for the log's record of where the round came from (#165).
+  sendQuestion(value, { yearPickerReply: kind === "year" });
 }
 
 // A pick counts at once, and one made with the mouse or by touch answers a
@@ -393,7 +395,7 @@ composer.addEventListener("submit", (e) => {
 });
 
 // One turn: show the question, stream the answer, decorate it.
-async function sendQuestion(q) {
+async function sendQuestion(q, { yearPickerReply = false } = {}) {
   // The pickers as the question leaves, for `syncPickers`, and the
   // conversation it belongs to ("Börja om" starts a new one).
   const sent = { program: state.pickProgram, year: state.pickYear };
@@ -438,6 +440,7 @@ async function sendQuestion(q) {
         session_id: state.sessionId,
         opt_out: state.optOut,
         learn_more: state.learnMore,
+        year_picker_reply: yearPickerReply,
         ...pickerPayload(),
       }),
     });
