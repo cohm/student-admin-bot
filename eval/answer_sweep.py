@@ -195,6 +195,19 @@ CASES: list[Case] = [
         lambda r: None if r.answered else "refused",
     ),
     Case(
+        "studyplan-season",
+        "studyplan",
+        "Vilka kurser är obligatoriska i årskurs 1 på CTFYS för antagna VT2025?",
+        "#148 CTFYS has no spring round: answer from HT2025 and say so",
+        lambda r: (
+            "refused"
+            if not r.answered
+            else None
+            if "ingen antagning VT2025" in r.rendered and "/20252" in " ".join(r.source_urls)
+            else "no note naming VT2025, or not the HT2025 plan"
+        ),
+    ),
+    Case(
         "studyplan-compulsory",
         "studyplan",
         "Vilka kurser är obligatoriska i CTFYS årskurs 3 HT2024?",

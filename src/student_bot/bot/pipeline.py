@@ -475,6 +475,7 @@ def turn_priors(memory: ConversationMemory, user_id: str, root_id: str) -> dict[
         "program_prior": memory.get_program_code(user_id, root_id),
         "admission_term_prior": term,
         "admission_year_prefix_prior": year,
+        "admission_season_prior": memory.get_admission_season(user_id, root_id),
         "pending_question_prior": memory.get_pending_question(user_id, root_id),
         "pending_defaulted_prior": memory.pending_is_defaulted(user_id, root_id),
     }
@@ -940,24 +941,48 @@ def _render(
     return "".join(parts).strip()
 
 
-def _defaulted_term_note(lang: str, term: str | None, channel: str) -> str:
+def _season_en(term: str) -> str:
+    """'20252' -> 'autumn 2025', '20251' -> 'spring 2025'."""
+    return f"{'autumn' if term.endswith('2') else 'spring'} {term[:4]}"
+
+
+def _defaulted_term_note(
+    lang: str, term: str | None, channel: str, alternative: str | None = None
+) -> str:
     """Names the study plan a defaulted admission round picked, or "" without one.
-    Only the web UI has a year picker to point at."""
+    Only the web UI has a year picker to point at. The example is the year's
+    other round when it has one ("VT2025" next to HT2025), else the autumn
+    before (#148)."""
     if not term:
         return ""
     web = channel == "web"
-    other = int(term[:4]) - 1
+    example = _term_label_sv(alternative) if alternative else f"HT{int(term[:4]) - 1}"
     if lang == "sv":
         pick = "välj året ovanför frågan eller " if web else ""
         return (
             f"\n\nSvaret utgår från utbildningsplanen för antagna {_term_label_sv(term)}. "
-            f'Antogs du en annan termin, {pick}skriv den, till exempel "HT{other}".'
+            f'Antogs du en annan termin, {pick}skriv den, till exempel "{example}".'
         )
-    season = "autumn" if term.endswith("2") else "spring"
     pick = "pick the year above the question or " if web else ""
     return (
-        f"\n\nThis answer is based on the study plan for students admitted {season} {term[:4]}. "
-        f'If you were admitted another term, {pick}say which, for example "HT{other}".'
+        f"\n\nThis answer is based on the study plan for students admitted {_season_en(term)}. "
+        f'If you were admitted another term, {pick}say which, for example "{example}".'
+    )
+
+
+def _season_missing_note(lang: str, missing: str | None, used: str | None) -> str:
+    """Says that the programme has no round in the season the student named,
+    and which round the answer used instead (#148). "" without one."""
+    if not (missing and used):
+        return ""
+    if lang == "sv":
+        return (
+            f"\n\nProgrammet har ingen antagning {_term_label_sv(missing)}, så svaret utgår "
+            f"från utbildningsplanen för antagna {_term_label_sv(used)}."
+        )
+    return (
+        f"\n\nThe programme has no {_season_en(missing)} admission, so this answer is based "
+        f"on the study plan for students admitted {_season_en(used)}."
     )
 
 
@@ -981,6 +1006,7 @@ def answer(
     admission_term_prior: str | None = None,
     admission_year_prefix_prior: str | None = None,
     channel: str = "mattermost",
+    admission_season_prior: str | None = None,
     learn_more: bool = False,
     pending_question_prior: str | None = None,
     pending_defaulted_prior: bool = False,
@@ -1082,6 +1108,7 @@ def answer(
         program_prior=program_prior,
         admission_term_prior=admission_term_prior,
         admission_year_prefix_prior=admission_year_prefix_prior,
+        admission_season_prior=admission_season_prior,
         admission_hints_override=reply_admission,
     )
     resolved_program_code = web_result.resolved_program_code if web_result else None
@@ -1109,6 +1136,9 @@ def answer(
         web_result.applied_admission_year_prefix if routed_programme else None
     )
     defaulted_admission_term = web_result.defaulted_admission_term if routed_programme else None
+    defaulted_alternative = web_result.defaulted_alternative if routed_programme else None
+    season_missing_term = web_result.season_missing_term if routed_programme else None
+    season_used_term = web_result.season_used_term if routed_programme else None
     # Only what earlier turns established: the current message speaks for
     # itself, and a single-turn question gets the same prompt as before.
     facts = _conversation_facts(
@@ -1508,12 +1538,23 @@ def answer(
     # The defaulted-term note belongs to the body the frontends display
     # (`numbered_body`), not to `answer`, which is what memory and the log keep.
     # Only when the model answered with that term's study plan in its context.
-    term_in_context = bool(defaulted_admission_term) and any(
-        f"/{defaulted_admission_term}" in (c.source_url or "") for c in retrieval.reranked
-    )
-    if not (answered and term_in_context) or corpus_answer:
+    def _plan_in_context(term: str | None) -> bool:
+        return (
+            bool(term)
+            and answered
+            and not corpus_answer
+            and any(f"/{term}" in (c.source_url or "") for c in retrieval.reranked)
+        )
+
+    if not _plan_in_context(defaulted_admission_term):
         defaulted_admission_term = None
-    term_note = _defaulted_term_note(lang, defaulted_admission_term, channel)
+    # The same for a season the programme lacks: said only when the answer
+    # rests on the round used instead.
+    if not _plan_in_context(season_used_term):
+        season_missing_term = season_used_term = None
+    term_note = _defaulted_term_note(
+        lang, defaulted_admission_term, channel, defaulted_alternative
+    ) + _season_missing_note(lang, season_missing_term, season_used_term)
     numbered_body += term_note
     if on_token and term_note:
         on_token(term_note)

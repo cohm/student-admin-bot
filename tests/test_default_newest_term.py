@@ -154,7 +154,7 @@ def web_answer(monkeypatch):
         rerank_score=3.5,
         source_url=url,
     )
-    defaulted: dict = {"term": None, "year": None, "calls": []}
+    defaulted: dict = {"term": None, "year": None, "calls": [], "extra": {}}
 
     def _router(_cfg, question, *_a, **kw):
         defaulted["calls"].append((question, kw.get("admission_hints_override")))
@@ -164,6 +164,7 @@ def web_answer(monkeypatch):
             resolved_program_code="CTFYS",
             applied_admission_year_prefix=defaulted["year"],
             defaulted_admission_term=defaulted["term"],
+            **defaulted["extra"],
         )
 
     monkeypatch.setattr(pipeline, "maybe_fetch_dynamic_web", _router)
@@ -321,3 +322,65 @@ def test_the_default_is_the_newest_started_cohort(monkeypatch):
     spring = ["20272", "20271", "20262"]
     r = _select_programme_urls("CTFYS", spring, AdmissionHints(), default_newest=True)
     assert r.defaulted_term == "20271"
+
+
+# --- the season the student named (#148) ---------------------------------
+
+_SEASON_LINE = (
+    "Programmet har ingen antagning VT2024, så svaret utgår från utbildningsplanen "
+    "för antagna HT2024."
+)
+
+
+def test_a_season_the_year_lacks_is_named_in_the_body_once(web_answer):
+    """The fetched page is 20242; the student asked for VT2024."""
+    web_answer.update(
+        year="2024", extra={"season_missing_term": "20241", "season_used_term": "20242"}
+    )
+    memory = ConversationMemory(get_config())
+    streamed: list[str] = []
+    q = "Vilka kurser är obligatoriska i årskurs 3 på CTFYS för antagna VT2024?"
+    result = answer(q, cfg=get_config(), on_token=streamed.append, **turn_priors(memory, "u", "t"))
+    remember_turn(memory, "u", "t", q, result)
+
+    assert result.numbered_body == f"Svar.\n\n{_SEASON_LINE}"
+    assert result.numbered_body in "".join(streamed)
+    assert _SEASON_LINE not in result.answer
+    # The year is kept, without the season, and nothing waits for a reply.
+    assert memory.get_admission_hints("u", "t") == (None, "2024")
+    assert memory.get_pending_question("u", "t") is None
+
+    web_answer["extra"] = {}
+    assert _SEASON_LINE not in _turn(memory, "Och i årskurs 2?").rendered
+
+
+@pytest.mark.parametrize("used, body", [("20252", "Svar."), ("20242", "")])
+def test_no_season_line_without_that_study_plan_or_an_answer(web_answer, monkeypatch, used, body):
+    web_answer["extra"] = {"season_missing_term": "20241", "season_used_term": used}
+    monkeypatch.setattr(pipeline, "_stream_answer", lambda *_a, **_kw: iter([body]))
+    assert "ingen antagning" not in answer(_Q, cfg=get_config()).rendered
+
+
+def test_the_english_season_line():
+    note = pipeline._season_missing_note("en", "20251", "20252")
+    assert "no spring 2025 admission" in note and "admitted autumn 2025." in note
+
+
+def test_the_note_suggests_the_other_round_of_the_year(web_answer):
+    web_answer.update(term="20242", extra={"defaulted_alternative": "20241"})
+    result = answer(_Q, cfg=get_config())
+    assert 'till exempel "VT2024"' in result.numbered_body
+    assert pipeline._defaulted_term_note("en", "20252", "cli").endswith('"HT2024".')
+
+
+def test_a_season_kept_from_another_programme_picks_its_round(kth):
+    """Memory keeps the season with the year when the picker changes the
+    programme (#148); without it the year's newest round is assumed."""
+    q = "Vad gäller i årskurs 1 på CTFYS?"
+    r = wr.maybe_fetch_dynamic_web(
+        _cfg(True), q, "sv", admission_year_prefix_prior="2024", admission_season_prior="1"
+    )
+    assert any("/CTFYS/20241" in u for u in r.source_urls)
+    assert r.applied_admission_term == "20241" and r.defaulted_admission_term is None
+    r = wr.maybe_fetch_dynamic_web(_cfg(True), q, "sv", admission_year_prefix_prior="2024")
+    assert (r.defaulted_admission_term, r.defaulted_alternative) == ("20242", "20241")
