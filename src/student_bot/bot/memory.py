@@ -35,6 +35,9 @@ class _Slot:
     # cohort's study plan.
     admission_term: str | None = None  # five-digit KTH period, e.g. "20242"
     admission_year_prefix: str | None = None  # four-digit year, e.g. "2024"
+    # The season ("1" VT, "2" HT) of a round typed for an earlier programme,
+    # kept with its year when the picker changes the programme (#148).
+    admission_season: str | None = None
     # The question a clarification asked about, or one answered for an assumed
     # admission round, so the reply ("CTFYS", "HT2023") can be answered together
     # with it. Lives one turn: callers set it after every turn, and None clears it.
@@ -171,6 +174,12 @@ class ConversationMemory:
             slot.last_used = now
             return (slot.admission_term, slot.admission_year_prefix)
 
+    def get_admission_season(self, user_id: str, root_id: str) -> str | None:
+        """The season kept with the year after a programme change, or None."""
+        with self._lock:
+            slot = self._store.get((user_id, root_id))
+            return slot.admission_season if slot else None
+
     def set_admission_hints(
         self,
         user_id: str,
@@ -200,6 +209,8 @@ class ConversationMemory:
                 slot.admission_term = exact_term
             if replace or year_prefix is not None:
                 slot.admission_year_prefix = year_prefix
+            if replace or exact_term is not None or year_prefix is not None:
+                slot.admission_season = None
             slot.last_used = now
 
     def apply_picker(
@@ -228,10 +239,13 @@ class ConversationMemory:
                     slot.admission_year_prefix = (
                         slot.admission_year_prefix or slot.admission_term[:4]
                     )
+                    # So does its season: "VT2025" stays spring (#148).
+                    slot.admission_season = slot.admission_term[-1]
                     slot.admission_term = None
             held_year = slot.admission_year_prefix or (slot.admission_term or "")[:4] or None
             if admission_year is not None and (admission_year or None) != held_year:
                 slot.admission_term, slot.admission_year_prefix = None, admission_year or None
+                slot.admission_season = None
             slot.last_used = now
 
     def history_truncated(self, user_id: str, root_id: str) -> bool:

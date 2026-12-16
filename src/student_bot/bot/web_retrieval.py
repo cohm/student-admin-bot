@@ -171,6 +171,19 @@ class ProgrammeRootResolution:
     defaulted_term: str | None = None
     # Term the student's year and season ("VT2024") singled out among several.
     stated_term: str | None = None
+    # Another round of `defaulted_term`'s year ("20251" next to "20252"): the
+    # example the note under the answer suggests. None when the year has one.
+    defaulted_alternative: str | None = None
+    # The student named a season the year has no round in ("VT2025" when 2025
+    # only has HT): the round they named, and the year's round used instead,
+    # which the answer then says (#148).
+    season_missing_term: str | None = None
+    season_used_term: str | None = None
+
+
+def _other_round_of_year(term: str, terms: list[str]) -> str | None:
+    """Another round in `term`'s year, e.g. "20251" for "20252", or None."""
+    return next((t for t in terms if t[:4] == term[:4] and t != term), None)
 
 
 def _parse_programme_year_level(q: str) -> int | None:
@@ -660,6 +673,12 @@ class WebFetchResult:
     # with several (`dynamic_web.default_newest_term`). Kept apart from
     # `applied_admission_term` so memory never holds a term nobody stated.
     defaulted_admission_term: str | None = None
+    # Another round of the defaulted term's year, for the note's example.
+    defaulted_alternative: str | None = None
+    # A season the year has no round in, and the round used instead (see
+    # `ProgrammeRootResolution.season_missing_term`). Not persisted.
+    season_missing_term: str | None = None
+    season_used_term: str | None = None
 
 
 def _compiled_patterns(cfg: Config) -> list[re.Pattern[str]]:
@@ -2761,7 +2780,9 @@ def _select_programme_urls(
         if default_newest:
             newest = _newest_started(terms, year_level)
             return ProgrammeRootResolution(
-                queue_urls=[f"{root}/{newest}{year_suffix}"], defaulted_term=newest
+                queue_urls=[f"{root}/{newest}{year_suffix}"],
+                defaulted_term=newest,
+                defaulted_alternative=_other_round_of_year(newest, terms),
             )
         return ProgrammeRootResolution(
             queue_urls=[],
@@ -2773,7 +2794,20 @@ def _select_programme_urls(
         cands = []
 
     if len(cands) == 1:
-        return ProgrammeRootResolution(queue_urls=[f"{root}/{cands[0]}{year_suffix}"])
+        only = cands[0]
+        if hints.season and hints.year_prefix and not only.endswith(hints.season):
+            # The year's only round is the other season: answer from it, and say so.
+            return ProgrammeRootResolution(
+                queue_urls=[f"{root}/{only}{year_suffix}"],
+                season_missing_term=f"{hints.year_prefix}{hints.season}",
+                season_used_term=only,
+            )
+        # A season that matches makes it the round stated, so memory keeps the
+        # term and not just its year (#148).
+        return ProgrammeRootResolution(
+            queue_urls=[f"{root}/{only}{year_suffix}"],
+            stated_term=only if hints.season else None,
+        )
     if not cands:
         if hints.year_prefix:
             miss_sv = f"Din sökning matchade ingen period som börjar på {hints.year_prefix}."
@@ -2795,7 +2829,9 @@ def _select_programme_urls(
     if default_newest:
         newest = _newest_started(cands)
         return ProgrammeRootResolution(
-            queue_urls=[f"{root}/{newest}{year_suffix}"], defaulted_term=newest
+            queue_urls=[f"{root}/{newest}{year_suffix}"],
+            defaulted_term=newest,
+            defaulted_alternative=_other_round_of_year(newest, cands),
         )
 
     preview = ", ".join(cands[:12])
@@ -3010,6 +3046,7 @@ def maybe_fetch_dynamic_web(
     program_prior: str | None = None,
     admission_term_prior: str | None = None,
     admission_year_prefix_prior: str | None = None,
+    admission_season_prior: str | None = None,
     admission_hints_override: AdmissionHints | None = None,
 ) -> WebFetchResult | None:
     """`admission_hints_override` is the admission year a student's reply to a
@@ -3097,7 +3134,11 @@ def maybe_fetch_dynamic_web(
         if admission_term_prior:
             hints = AdmissionHints(exact_term=admission_term_prior)
         elif admission_year_prefix_prior:
-            hints = AdmissionHints(year_prefix=admission_year_prefix_prior)
+            # The season of a round typed for another programme, kept when
+            # the picker changed the programme (#148).
+            hints = AdmissionHints(
+                year_prefix=admission_year_prefix_prior, season=admission_season_prior
+            )
     year_level = _parse_programme_year_level(question)
 
     # When the question's wording matches more than one program code, decide
@@ -3116,7 +3157,9 @@ def maybe_fetch_dynamic_web(
     queue: list[str] = list(course_urls)
     resolved_program_code: str | None = None
     defaulted_admission_term: str | None = None
+    defaulted_alternative: str | None = None
     stated_admission_term: str | None = None
+    season_missing: tuple[str, str] | None = None
     for root in prog_roots:
         res = _resolve_program_root_targets(
             cfg, root, hints, year_level=year_level, question=question
@@ -3138,7 +3181,11 @@ def maybe_fetch_dynamic_web(
         if resolved_program_code is None:
             resolved_program_code = _program_segment_code(root)
             stated_admission_term = res.stated_term
-        defaulted_admission_term = defaulted_admission_term or res.defaulted_term
+            if res.season_missing_term and res.season_used_term:
+                season_missing = (res.season_missing_term, res.season_used_term)
+        if res.defaulted_term and not defaulted_admission_term:
+            defaulted_admission_term = res.defaulted_term
+            defaulted_alternative = res.defaulted_alternative
 
     # Course-without-code path. Triggers when the question references a course
     # by name (no explicit code) and a program code is known — either
@@ -3341,4 +3388,7 @@ def maybe_fetch_dynamic_web(
         applied_admission_term=hints.exact_term or stated_admission_term,
         applied_admission_year_prefix=None if stated_admission_term else hints.year_prefix,
         defaulted_admission_term=defaulted_admission_term,
+        defaulted_alternative=defaulted_alternative,
+        season_missing_term=season_missing[0] if season_missing else None,
+        season_used_term=season_missing[1] if season_missing else None,
     )
