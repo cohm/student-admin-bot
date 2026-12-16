@@ -18,9 +18,18 @@ CTFYS_COURSES = [
 ]
 
 
+# The programme codes the pipeline expands, as the alias table gives them.
+ALIASES = {
+    "civilingenjörsutbildning i teknisk fysik": "CTFYS",
+    "civilingenjörsutbildning i design och produktframtagning": "CDEPR",
+    "kandidatprogram i medieteknik": "MEDIA",
+}
+
+
 @pytest.fixture
 def ctfys(monkeypatch):
     monkeypatch.setattr(web_retrieval, "_cached_terms_for_code", lambda cfg, code: ["20252"])
+    monkeypatch.setattr(web_retrieval, "_get_program_aliases", lambda _cfg: dict(ALIASES))
     monkeypatch.setattr(cr, "_fetch_program_courses", lambda cfg, code, term: CTFYS_COURSES)
     return get_config()
 
@@ -119,3 +128,44 @@ def test_a_one_word_name_needs_an_exact_word_of_eight_letters():
     assert not cr._named_in_question("Fysik I", {"tentan", "fysik"})
     assert not cr._named_in_question("Mekanik", {"kurs", "mekanik"})
     assert not cr._named_in_question("Datorteknik, grundkurs", {"kurser", "datateknik"})
+
+
+# ---- the programme-name strip touches only programme codes (#164) ---------
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "När är tenta (differentialekvationer och transformmetoder) och (reglerteknik)?",
+        # "media" written lowercase is a word: the pipeline leaves it unexpanded.
+        "Finns gamla tentor som media (differentialekvationer och transformmetoder, reglerteknik)?",
+    ],
+)
+def test_a_course_in_parentheses_after_a_five_letter_word_is_named(ctfys, q):
+    """On main the strip removed any parenthesis after five letters, so these
+    fell through to the fuzzy match, which found one course at most."""
+    res = cr.resolve_course_intent(ctfys, q, program_prior="CTFYS")
+    assert res is not None and res.matched_phrase == q
+    assert sorted(_codes(res)) == ["EL1000", "SF1683"]
+
+
+def test_a_code_in_any_casing_loses_the_name_the_pipeline_wrote(ctfys, monkeypatch):
+    """The pipeline matches codes case-insensitively and keeps the student's casing."""
+    courses = [("MF1062", "Design och produktframtagning"), ("MJ1112", "Tillämpad termodynamik")]
+    monkeypatch.setattr(cr, "_fetch_program_courses", lambda cfg, code, term: courses)
+    q = (
+        "Hur går tentan i termodynamik till?\n\n"
+        "cdepr (Civilingenjörsutbildning i design och produktframtagning)"
+    )
+    assert _codes(cr.resolve_course_intent(ctfys, q, program_now="CDEPR")) == ["MJ1112"]
+
+
+def test_without_the_alias_table_nothing_is_stripped(ctfys, monkeypatch):
+    """The pipeline expands nothing when the table fails to load."""
+
+    def _fail(_cfg):
+        raise OSError("no network")
+
+    monkeypatch.setattr(web_retrieval, "_get_program_aliases", _fail)
+    q = "När är tenta (reglerteknik)?"
+    assert cr._strip_programme_names(ctfys, q) == q

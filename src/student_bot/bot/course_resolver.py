@@ -248,8 +248,11 @@ _cached_names: tuple[float, frozenset[str]] | None = None
 def cached_course_names(cfg: Config) -> frozenset[str]:
     """Every course name on the programme year pages the weekly study-plan
     warm (`kth_study_plan`) keeps in the web cache. Empty before the first
-    warm, so callers then simply don't know what a course is called."""
+    warm, so callers then simply don't know what a course is called. Empty
+    too with `study_plan_cache` off: nothing keeps the names current then."""
     global _cached_names
+    if not cfg.study_plan_cache.enabled:
+        return frozenset()
     now = time.time()
     if _cached_names and now - _cached_names[0] < _CACHED_NAMES_TTL_SECONDS:
         return _cached_names[1]
@@ -272,6 +275,37 @@ def cached_course_names(cfg: Config) -> frozenset[str]:
         return frozenset()
     _cached_names = (now, frozenset(names))
     return _cached_names[1]
+
+
+# A five-letter word and the parentheticals right after it: where
+# `pipeline._expand_program_codes` puts a programme's name.
+_CODE_THEN_PARENS_RE = re.compile(r"\b([A-Za-z]{5})(?: \((?:[^()]|\([^()]*\))*\))+")
+
+
+def _strip_programme_names(cfg: Config, question: str) -> str:
+    """The question without the programme names the pipeline wrote after
+    programme codes. Only after a code it expands: "tenta (reglerteknik)" is
+    the student's own parenthesis, and "ctfys (…)" is expanded like "CTFYS"
+    (#164)."""
+    # Local imports: pipeline imports this module, web_retrieval nothing from it.
+    from student_bot.bot.pipeline import _AMBIGUOUS_PROGRAM_CODES
+    from student_bot.bot.web_retrieval import _get_program_aliases
+
+    try:
+        codes = {str(c).upper() for c in _get_program_aliases(cfg).values()}
+    except Exception:
+        # The pipeline expanded nothing either: it treats the failure the same way.
+        log.warning("course-resolver: programme aliases unavailable", exc_info=True)
+        return question
+
+    def _drop(m: re.Match) -> str:
+        word = m.group(1)
+        code = word.upper()
+        if code not in codes or (code in _AMBIGUOUS_PROGRAM_CODES and word != code):
+            return m.group(0)
+        return word
+
+    return _CODE_THEN_PARENS_RE.sub(_drop, question)
 
 
 def question_names_a_course(cfg: Config, question: str) -> bool:
@@ -407,7 +441,7 @@ def resolve_course_intent(
     # fortsättningskurs") are alternatives, listed below.
     # Not the student's words: the programme name the pipeline adds after a
     # programme code ("CDEPR (… design och produktframtagning)", also a course).
-    unexpanded = re.sub(r"\b([A-Za-z]{5})(?: \((?:[^()]|\([^()]*\))*\))+", r"\1", question)
+    unexpanded = _strip_programme_names(cfg, question)
     q_words = re.findall(r"[a-z0-9åäö]+", _norm(unexpanded))
     q_tokens = set(q_words)
     named_tokens = {
