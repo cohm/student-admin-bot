@@ -108,6 +108,7 @@
 
       "stats.title": "Statistik",
       "stats.summary": "Loggade frågor: {logged} · Besvarade: {answered} · Genomsnittlig latens: {latency} ms · Anonym räknare (opt-out): {anon}",
+      "stats.rounds": "Antagningsomgång i programsvar: angiven {stated} · väljaren {picker} · från tidigare i samtalet {memory} · antagen {assumed} (svar som angav omgången efteråt: {replies})",
       "stats.th.topic": "Ämne",
       "stats.th.n": "N",
       "stats.th.answered": "Besvarade",
@@ -362,6 +363,7 @@
 
       "stats.title": "Stats",
       "stats.summary": "Logged questions: {logged} · Answered: {answered} · Average latency: {latency} ms · Anonymous counter (opt-out): {anon}",
+      "stats.rounds": "Admission round in programme answers: stated {stated} · picker {picker} · from earlier in the conversation {memory} · assumed {assumed} (replies stating the round afterwards: {replies})",
       "stats.th.topic": "Topic",
       "stats.th.n": "N",
       "stats.th.answered": "Answered",
