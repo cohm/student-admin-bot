@@ -442,10 +442,13 @@ class AnswerResult:
     defaulted_admission_term: str | None = None
     # For qa_log (#165): the round the study plan was picked by (a term, a
     # year, or the assumed term), where it came from — "stated", "picker",
-    # "memory", "assumed" or None — and whether this turn is a reply stating
-    # the round to an answer that assumed it. Set by `answer`.
+    # "memory", "assumed" or None — whether the answer rests on that round's
+    # study plan (False when it cites only the corpus, or nothing was
+    # answered; None with no round), and whether this turn is a reply stating
+    # the round to an answer that assumed it. The source is set by `answer`.
     admission_term_used: str | None = None
     admission_term_source: str | None = None
+    admission_term_in_answer: bool | None = None
     assumed_round_reply: bool = False
     # The router's view of the source ("stated", "prior", "assumed"), before
     # `answer` tells a picker apart from an earlier typed round.
@@ -1055,10 +1058,6 @@ def answer(
         year_picker_reply=year_picker_reply,
         admission_source_prior=admission_source_prior,
     )
-    if result.admission_term_source:
-        result.admission_term_used = (
-            result.defaulted_admission_term or result.admission_term or result.admission_year_prefix
-        )
     return result
 
 
@@ -1615,11 +1614,18 @@ def _answer(
             and any(f"/{term}" in (c.source_url or "") for c in retrieval.reranked)
         )
 
+    # For qa_log (#165): the round the study plan was picked by, logged with
+    # its source whether or not the answer used that plan, and whether it did.
+    # Taken before the assumed term is cleared below.
+    term_used = (
+        (defaulted_admission_term or applied_admission_term or applied_admission_year_prefix)
+        if router_source
+        else None
+    )
+    term_in_answer = _plan_in_context(term_used) if term_used else None
+
     if not _plan_in_context(defaulted_admission_term):
         defaulted_admission_term = None
-        # The answer does not rest on the assumed round, and says nothing of it.
-        if router_source == "assumed":
-            router_source = None
     # The same for a season the programme lacks: said only when the answer
     # rests on the round used instead.
     if not _plan_in_context(season_used_term):
@@ -1700,6 +1706,8 @@ def _answer(
         admission_year_prefix=applied_admission_year_prefix,
         defaulted_admission_term=defaulted_admission_term,
         admission_router_source=router_source,
+        admission_term_used=term_used,
+        admission_term_in_answer=term_in_answer,
         merged_question=merged_question,
         chroma_ms=retrieval.chroma_ms,
         rerank_ms=retrieval.rerank_ms,

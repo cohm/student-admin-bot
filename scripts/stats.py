@@ -113,8 +113,10 @@ def _print_reasons(console: Console, rows: list[dict], range_label: str) -> None
 
 
 def _print_rounds(console: Console, s: dict, range_label: str) -> None:
-    """Where the admission round of programme answers came from (#165)."""
-    if not s["total"]:
+    """Where the admission round of programme answers came from (#165): only
+    answers that rest on the round's study plan, then the plans fetched but
+    not used."""
+    if not (s["total"] or s["unused"]):
         return
     t = Table(title=f"Admission round in programme answers ({range_label})")
     t.add_column("source")
@@ -123,6 +125,9 @@ def _print_rounds(console: Console, s: dict, range_label: str) -> None:
     for src, n in s["by_source"].items():
         t.add_row(src, str(n), f"{n / s['total']:.0%}")
     console.print(t)
+    if s["unused"]:
+        # The answer cites only the corpus, or nothing was answered.
+        console.print(f"study plans fetched but not used: {s['unused']}")
     if s["assumed"]:
         console.print(
             f"replies stating the round after an assumed one: {s['replies']} "

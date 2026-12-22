@@ -441,6 +441,7 @@ class StudentBot:
             admission_term=result.admission_term_used,
             admission_term_source=result.admission_term_source,
             assumed_round_reply=result.assumed_round_reply,
+            admission_term_in_answer=result.admission_term_in_answer,
         )
 
         # Topic classification runs AFTER the user has their answer so it

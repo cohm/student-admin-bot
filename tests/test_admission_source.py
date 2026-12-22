@@ -4,8 +4,14 @@ Since #161 a programme question without a round is answered for the newest
 started cohort instead of being asked about, so it no longer counts as a
 clarification. qa_log now records, per turn, the round used, its source —
 "stated" (typed in this message), "picker" (the web year picker), "memory"
-(typed earlier in the thread), "assumed" — and whether the turn is a reply
-that only states a round, to an answer that assumed one.
+(typed earlier in the thread), "assumed" — whether the answer rests on that
+round's study plan, and whether the turn is a reply that only states a round,
+to an answer that assumed one.
+
+The round and its source are logged whether or not the answer used the plan
+(agreed on #189): an answer citing only the corpus is logged with
+`admission_term_in_answer` 0, so the stats can leave it out and still show how
+often a plan is fetched for nothing.
 
 Inside the pipeline a picked year and a typed one look the same (the web layer
 writes the picker into memory first), so memory keeps the origin.
@@ -201,16 +207,28 @@ def test_typing_a_round_takes_over_from_the_picker(router):
     assert _row(_turn(memory, "Och i årskurs 2?")) == ("2022", "memory", False)
 
 
-def test_an_assumed_round_the_answer_does_not_rest_on_is_not_recorded(router):
-    """The fetched page is 20242: an assumed 20252 never reached the model."""
+def test_an_assumed_round_the_answer_does_not_rest_on_is_still_recorded(router):
+    """The fetched page is 20242: an assumed 20252 never reached the model. It
+    is logged, as not in the answer, and the answer has no note about it."""
     router.next = dict(defaulted_admission_term="20252", admission_term_source="assumed")
     result = answer(_Q, cfg=get_config())
-    assert _row(result) == (None, None, False)
+    assert _row(result) == ("20252", "assumed", False)
+    assert result.admission_term_in_answer is False
+    assert result.defaulted_admission_term is None
+
+
+def test_an_assumed_round_the_answer_rests_on(router):
+    router.next = _ASSUMED
+    result = answer(_Q, cfg=get_config())
+    assert _row(result) == ("20242", "assumed", False)
+    assert result.admission_term_in_answer is True
 
 
 def test_no_programme_no_round(router, monkeypatch):
     monkeypatch.setattr(pipeline, "maybe_fetch_dynamic_web", lambda *_a, **_kw: None)
-    assert _row(answer("När är omtentan i SF1625?", cfg=get_config())) == (None, None, False)
+    result = answer("När är omtentan i SF1625?", cfg=get_config())
+    assert _row(result) == (None, None, False)
+    assert result.admission_term_in_answer is None
 
 
 # --- memory -------------------------------------------------------------------
@@ -245,13 +263,14 @@ TURN = dict(
 )  # fmt: skip
 
 
-def _log(db, channel_type, term, source, reply=False):
+def _log(db, channel_type, term, source, reply=False, in_answer=True):
     db.record_qa(
         user_id="u",
         channel_type=channel_type,
         admission_term=term,
         admission_term_source=source,
         assumed_round_reply=reply,
+        admission_term_in_answer=in_answer if source else None,
         **TURN,
     )
 
@@ -273,7 +292,22 @@ def test_an_old_qa_log_gains_the_columns(tmp_path):
     LogDB(cfg)
     with sqlite3.connect(path) as conn:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(qa_log)")}
-    assert {"admission_term", "admission_term_source", "assumed_round_reply"} <= cols
+    assert {
+        "admission_term",
+        "admission_term_source",
+        "assumed_round_reply",
+        "admission_term_in_answer",
+    } <= cols
+
+
+def test_the_in_answer_flag_is_stored(db):
+    log, cfg = db
+    _log(log, "W", "20242", "assumed", in_answer=False)
+    _log(log, "W", "2023", "stated")
+    _log(log, "W", None, None)
+    with sqlite3.connect(cfg.paths.logs_db) as conn:
+        flags = [r[0] for r in conn.execute("SELECT admission_term_in_answer FROM qa_log")]
+    assert flags == [0, 1, None]
 
 
 def test_source_counts_replies_and_channel_filter(db):
@@ -284,12 +318,15 @@ def test_source_counts_replies_and_channel_filter(db):
     _log(log, "D", "20242", "assumed")
     _log(log, "D", "2023", "stated", reply=True)
     _log(log, "D", None, None)  # no programme: not counted
+    # A plan fetched but not used: left out of the sources, counted apart.
+    _log(log, "W", "20242", "assumed", in_answer=False)
+    _log(log, "D", "2023", "memory", in_answer=False)
 
     s = log.admission_source_stats()
     assert s["by_source"] == {"stated": 1, "picker": 2, "memory": 0, "assumed": 2}
-    assert (s["total"], s["assumed"], s["replies"]) == (5, 2, 2)
+    assert (s["total"], s["assumed"], s["replies"], s["unused"]) == (5, 2, 2, 2)
     web = log.admission_source_stats(channel="web")
-    assert web["by_source"]["picker"] == 2 and web["replies"] == 1
+    assert web["by_source"]["picker"] == 2 and web["replies"] == 1 and web["unused"] == 1
     assert log.admission_source_stats(channel="mm")["by_source"]["picker"] == 0
 
 
@@ -297,13 +334,25 @@ def test_the_cli_and_stats_page_show_the_sources(db, monkeypatch):
     log, cfg = db
     _log(log, "W", "20242", "assumed")
     _log(log, "W", "2023", "stated", reply=True)
+    _log(log, "W", "20242", "assumed", in_answer=False)
     monkeypatch.setattr(stats, "get_config", lambda: cfg)
     out = CliRunner().invoke(stats.main, [], catch_exceptions=False).output
     assert "Admission round" in out and "assumed" in out
     assert "replies stating the round after an assumed one: 1 of 1 assumed (100%)" in out
+    assert "study plans fetched but not used: 1" in out
 
     from student_bot.web.app import _stats_page
 
     page = _stats_page(cfg, log).body.decode()
     assert 'data-i18n="stats.rounds"' in page
     assert 'data-assumed="1"' in page and 'data-replies="1"' in page
+    assert 'data-unused="1"' in page
+
+
+def test_only_unused_plans_still_show_the_line(db):
+    log, cfg = db
+    _log(log, "W", "20242", "assumed", in_answer=False)
+    from student_bot.web.app import _stats_page
+
+    page = _stats_page(cfg, log).body.decode()
+    assert 'data-unused="1"' in page and 'data-assumed="0"' in page

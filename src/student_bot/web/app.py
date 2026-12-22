@@ -765,6 +765,7 @@ def _stream_answer(
             admission_term=result.admission_term_used,
             admission_term_source=result.admission_term_source,
             assumed_round_reply=result.assumed_round_reply,
+            admission_term_in_answer=result.admission_term_in_answer,
         )
 
         # Persist the heavy diagnostic payload (assembled by the pipeline when
@@ -1432,8 +1433,8 @@ def _stats_page(
     rounds_html = (
         '<p class="stats-summary" data-i18n="stats.rounds" '
         + " ".join(f'data-{src}="{n}"' for src, n in rounds["by_source"].items())
-        + f' data-replies="{rounds["replies"]}"></p>'
-        if rounds["total"]
+        + f' data-replies="{rounds["replies"]}" data-unused="{rounds["unused"]}"></p>'
+        if rounds["total"] or rounds["unused"]
         else ""
     )
     by_topic = db.stats_by_topic(channel=channel)

@@ -167,6 +167,13 @@ MIGRATIONS: list[tuple[str, str]] = [
     ("qa_log.admission_term", "ALTER TABLE qa_log ADD COLUMN admission_term TEXT"),
     ("qa_log.admission_term_source", "ALTER TABLE qa_log ADD COLUMN admission_term_source TEXT"),
     ("qa_log.assumed_round_reply", "ALTER TABLE qa_log ADD COLUMN assumed_round_reply INTEGER"),
+    # 1 when the answer rests on that round's study plan, 0 when it cites
+    # only the corpus or nothing was answered: the plan was fetched but not
+    # used. NULL with no round. The round and source are logged either way.
+    (
+        "qa_log.admission_term_in_answer",
+        "ALTER TABLE qa_log ADD COLUMN admission_term_in_answer INTEGER",
+    ),
     # Why a 👎 was given (#177): one of FEEDBACK_REASONS, plus an optional
     # free-text comment. Web only; Mattermost has reactions and nothing else.
     # The comment is stored verbatim, like qa_log.question, and is dropped
@@ -322,6 +329,7 @@ class LogDB:
         admission_term: str | None = None,
         admission_term_source: str | None = None,
         assumed_round_reply: bool = False,
+        admission_term_in_answer: bool | None = None,
     ) -> int | None:
         """Record a Q&A row, or skip (returning None) when the user opted out.
 
@@ -344,9 +352,10 @@ class LogDB:
                     prompt_tokens, gen_tokens,
                     ttft_ms, gen_tps, llm_model,
                     chroma_ms, rerank_ms, llm_ms, classify_ms, rss_mb,
-                    admission_term, admission_term_source, assumed_round_reply
+                    admission_term, admission_term_source, assumed_round_reply,
+                    admission_term_in_answer
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                          ?, ?, ?, ?, ?, ?, ?)
+                          ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(time.time()),
@@ -380,6 +389,7 @@ class LogDB:
                     admission_term,
                     admission_term_source,
                     1 if assumed_round_reply else 0,
+                    None if admission_term_in_answer is None else int(admission_term_in_answer),
                 ),
             )
             conn.commit()
@@ -705,20 +715,23 @@ class LogDB:
     def admission_source_stats(self, since_ts: int = 0, channel: str | None = None) -> dict:
         """Where the admission round of routed turns came from (#165).
 
-        `by_source` counts turns per source, all four present (zero when
-        none). `replies` counts replies that only state a round, to an answer
-        that assumed one: a student correcting the assumption, or confirming
-        it. `assumed` is the denominator for that rate. Rows from before the
-        migration have no source and are not counted.
+        `by_source` counts the turns whose answer rests on the round's study
+        plan, per source, all four present (zero when none). `unused` counts
+        the turns that fetched a plan the answer did not use (it cites only the
+        corpus, or nothing was answered), whatever the source. `replies` counts
+        replies that only state a round, to an answer that assumed one: a
+        student correcting the assumption, or confirming it. `assumed` is the
+        denominator for that rate. Rows from before the migration have no
+        source and are not counted.
         """
         ch_sql, ch_params = self._channel_clause(channel)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT q.admission_term_source, COUNT(*)
+                SELECT q.admission_term_source, COALESCE(q.admission_term_in_answer, 0), COUNT(*)
                 FROM qa_log q
                 WHERE q.ts >= ? AND q.admission_term_source IS NOT NULL{ch_sql}
-                GROUP BY q.admission_term_source
+                GROUP BY q.admission_term_source, COALESCE(q.admission_term_in_answer, 0)
                 """,
                 (since_ts, *ch_params),
             ).fetchall()
@@ -728,11 +741,16 @@ class LogDB:
                 (since_ts, *ch_params),
             ).fetchone()[0]
         counts = {src: 0 for src in self.ADMISSION_SOURCES}
-        for src, n in rows:
-            counts[src] = counts.get(src, 0) + int(n)
+        unused = 0
+        for src, in_answer, n in rows:
+            if in_answer:
+                counts[src] = counts.get(src, 0) + int(n)
+            else:
+                unused += int(n)
         return {
             "by_source": counts,
             "total": sum(counts.values()),
+            "unused": unused,
             "assumed": counts["assumed"],
             "replies": int(replies or 0),
         }

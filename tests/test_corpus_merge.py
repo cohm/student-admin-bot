@@ -55,12 +55,15 @@ def run(monkeypatch):
         body: str = "Svar.",
         term: str | None = None,
         cfg=None,
+        source_prior: str | None = None,
+        **web,
     ):
         fetched = WebFetchResult(
             chunks=plan,
             source_urls=[_PLAN_URL],
             resolved_program_code="CTFYS",
             defaulted_admission_term=term,
+            **web,
         )
         monkeypatch.setattr(pipeline, "maybe_fetch_dynamic_web", lambda *_a, **_kw: fetched)
         # The pipeline looks the code up to name the programme; not over the network.
@@ -73,7 +76,12 @@ def run(monkeypatch):
             lambda _cfg, q, **_kw: RetrievalResult(query=q, candidates=corpus, reranked=corpus),
         )
         monkeypatch.setattr(pipeline, "_stream_answer", lambda *_a, **_kw: iter([body]))
-        return answer(question or _Q, cfg=cfg or get_config(), program_prior="CTFYS")
+        return answer(
+            question or _Q,
+            cfg=cfg or get_config(),
+            program_prior="CTFYS",
+            admission_source_prior=source_prior,
+        )
 
     return _run
 
@@ -186,3 +194,37 @@ def test_a_corpus_answer_from_a_corpus_that_failed_its_gate_keeps_the_fetch_gate
     assert [c.doc_title for c in result.cited_chunks] == ["good"]
     assert _NOTE not in result.rendered and result.defaulted_admission_term is None
     assert result.gate.reason == "web_live"
+
+
+# --- what qa_log records about the round (#165, agreed on #189) -----------------
+
+# Emil's cases: the fetch fires on "år 2" / "årskurs 2", the answer comes from
+# the corpus. The round and its source are kept, marked as not in the answer.
+_SOURCES = [
+    (dict(term=_TERM, admission_term_source="assumed"), None, (_TERM, "assumed")),
+    (dict(applied_admission_term=_TERM, admission_term_source="stated"), None, (_TERM, "stated")),
+    (dict(applied_admission_year_prefix="2025", admission_term_source="prior"), "picker",
+     ("2025", "picker")),
+    (dict(applied_admission_year_prefix="2025", admission_term_source="prior"), "stated",
+     ("2025", "memory")),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("web, source_prior, logged", _SOURCES)
+def test_a_corpus_answer_logs_the_round_as_not_in_the_answer(run, web, source_prior, logged):
+    result = run(_PLAN, _CORPUS, body="Svar [corpus-a].", source_prior=source_prior, **web)
+
+    assert (result.admission_term_used, result.admission_term_source) == logged
+    assert result.admission_term_in_answer is False
+    assert _NOTE not in result.rendered
+
+
+@pytest.mark.parametrize("web, source_prior, logged", _SOURCES)
+@pytest.mark.parametrize("body", ["Svar [plan1].", "Svar [plan1] och [corpus-a].", "Svar."])
+def test_an_answer_on_the_plan_logs_the_round_as_in_the_answer(
+    run, web, source_prior, logged, body
+):
+    result = run(_PLAN, _CORPUS, body=body, source_prior=source_prior, **web)
+
+    assert (result.admission_term_used, result.admission_term_source) == logged
+    assert result.admission_term_in_answer is True
