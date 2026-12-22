@@ -158,6 +158,15 @@ MIGRATIONS: list[tuple[str, str]] = [
     ("qa_log.shadow_topic_ms", "ALTER TABLE qa_log ADD COLUMN shadow_topic_ms INTEGER"),
     ("qa_log.shadow_topic_model", "ALTER TABLE qa_log ADD COLUMN shadow_topic_model TEXT"),
     ("qa_log.shadow_topic_error", "ALTER TABLE qa_log ADD COLUMN shadow_topic_error TEXT"),
+    # The admission round a programme's study plan was picked by (#165): the
+    # term or year used (or the one assumed), where it came from — "stated"
+    # (typed in this message), "picker" (the web year picker), "memory" (typed
+    # earlier in the thread), "assumed" (the newest round, since #161) — and 1
+    # on a reply that only states a round, to an answer that assumed one. NULL
+    # when no study plan was picked, and on rows from before the migration.
+    ("qa_log.admission_term", "ALTER TABLE qa_log ADD COLUMN admission_term TEXT"),
+    ("qa_log.admission_term_source", "ALTER TABLE qa_log ADD COLUMN admission_term_source TEXT"),
+    ("qa_log.assumed_round_reply", "ALTER TABLE qa_log ADD COLUMN assumed_round_reply INTEGER"),
     # Why a 👎 was given (#177): one of FEEDBACK_REASONS, plus an optional
     # free-text comment. Web only; Mattermost has reactions and nothing else.
     # The comment is stored verbatim, like qa_log.question, and is dropped
@@ -310,6 +319,9 @@ class LogDB:
         llm_ms: int | None = None,
         classify_ms: int | None = None,
         rss_mb: int | None = None,
+        admission_term: str | None = None,
+        admission_term_source: str | None = None,
+        assumed_round_reply: bool = False,
     ) -> int | None:
         """Record a Q&A row, or skip (returning None) when the user opted out.
 
@@ -331,8 +343,10 @@ class LogDB:
                     question_expanded, jargon_hits,
                     prompt_tokens, gen_tokens,
                     ttft_ms, gen_tps, llm_model,
-                    chroma_ms, rerank_ms, llm_ms, classify_ms, rss_mb
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    chroma_ms, rerank_ms, llm_ms, classify_ms, rss_mb,
+                    admission_term, admission_term_source, assumed_round_reply
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(time.time()),
@@ -363,6 +377,9 @@ class LogDB:
                     llm_ms,
                     classify_ms,
                     rss_mb,
+                    admission_term,
+                    admission_term_source,
+                    1 if assumed_round_reply else 0,
                 ),
             )
             conn.commit()
@@ -681,6 +698,44 @@ class LogDB:
             }
             for r in rows
         ]
+
+    # Every source the admission_term_source column can hold, in report order.
+    ADMISSION_SOURCES: tuple[str, ...] = ("stated", "picker", "memory", "assumed")
+
+    def admission_source_stats(self, since_ts: int = 0, channel: str | None = None) -> dict:
+        """Where the admission round of routed turns came from (#165).
+
+        `by_source` counts turns per source, all four present (zero when
+        none). `replies` counts replies that only state a round, to an answer
+        that assumed one: a student correcting the assumption, or confirming
+        it. `assumed` is the denominator for that rate. Rows from before the
+        migration have no source and are not counted.
+        """
+        ch_sql, ch_params = self._channel_clause(channel)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT q.admission_term_source, COUNT(*)
+                FROM qa_log q
+                WHERE q.ts >= ? AND q.admission_term_source IS NOT NULL{ch_sql}
+                GROUP BY q.admission_term_source
+                """,
+                (since_ts, *ch_params),
+            ).fetchall()
+            replies = conn.execute(
+                f"SELECT COUNT(*) FROM qa_log q "
+                f"WHERE q.ts >= ? AND q.assumed_round_reply = 1{ch_sql}",
+                (since_ts, *ch_params),
+            ).fetchone()[0]
+        counts = {src: 0 for src in self.ADMISSION_SOURCES}
+        for src, n in rows:
+            counts[src] = counts.get(src, 0) + int(n)
+        return {
+            "by_source": counts,
+            "total": sum(counts.values()),
+            "assumed": counts["assumed"],
+            "replies": int(replies or 0),
+        }
 
     # Agreement is reported per band of the System One confidence, to see
     # whether a low score predicts a disagreement. [low, high).

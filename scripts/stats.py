@@ -93,6 +93,7 @@ def main(since: str | None, comments: bool):
         )
     console.print(body)
     _print_reasons(console, db.feedback_reason_counts(since_ts), range_label)
+    _print_rounds(console, db.admission_source_stats(since_ts), range_label)
     if comments:
         _print_comments(console, db.recent_feedback_comments(since_ts), range_label)
     _print_shadow(console, db.shadow_topic_stats(since_ts), range_label)
@@ -109,6 +110,24 @@ def _print_reasons(console: Console, rows: list[dict], range_label: str) -> None
     for r in rows:
         t.add_row(r["reason"] or "[dim]none given[/dim]", str(r["n"]), f"{r['n'] / total:.0%}")
     console.print(t)
+
+
+def _print_rounds(console: Console, s: dict, range_label: str) -> None:
+    """Where the admission round of programme answers came from (#165)."""
+    if not s["total"]:
+        return
+    t = Table(title=f"Admission round in programme answers ({range_label})")
+    t.add_column("source")
+    t.add_column("n", justify="right")
+    t.add_column("share", justify="right")
+    for src, n in s["by_source"].items():
+        t.add_row(src, str(n), f"{n / s['total']:.0%}")
+    console.print(t)
+    if s["assumed"]:
+        console.print(
+            f"replies stating the round after an assumed one: {s['replies']} "
+            f"of {s['assumed']} assumed ({s['replies'] / s['assumed']:.0%})"
+        )
 
 
 def _print_comments(console: Console, rows: list[dict], range_label: str) -> None:

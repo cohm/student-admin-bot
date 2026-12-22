@@ -234,6 +234,10 @@ class ChatRequest(BaseModel):
     # leaves memory alone; "" is the student emptying the picker.
     program_code: str | None = None
     admission_year: str | None = None
+    # This message is a year the student picked in the dropdown in answer to
+    # the bot (`answerPending` in app.js), not one they typed. Only for what
+    # qa_log records as the round's source (#165).
+    year_picker_reply: bool = False
 
     @field_validator("program_code")
     @classmethod
@@ -695,6 +699,7 @@ def _stream_answer(
                 rate_limit_key=web_user_id,
                 channel="web",
                 learn_more=bool(payload.learn_more),
+                year_picker_reply=bool(payload.year_picker_reply),
                 **priors,
             )
             result.session_expired = session_expired
@@ -757,6 +762,9 @@ def _stream_answer(
             rerank_ms=result.rerank_ms,
             llm_ms=result.llm_ms,
             rss_mb=result.rss_mb,
+            admission_term=result.admission_term_used,
+            admission_term_source=result.admission_term_source,
+            assumed_round_reply=result.assumed_round_reply,
         )
 
         # Persist the heavy diagnostic payload (assembled by the pipeline when
@@ -1083,7 +1091,7 @@ _HEADER_HTML = """\
 # Loaded into <head> on every server-rendered page, before notice.js, so
 # data-i18n attributes are translated before any other scripts run.
 _NOTICE_SCRIPT = (
-    '<script src="{static_prefix}/i18n.js?v=47"></script>'
+    '<script src="{static_prefix}/i18n.js?v=48"></script>'
     '<script src="{static_prefix}/notice.js?v=33" defer></script>'
 )
 
@@ -1417,6 +1425,17 @@ def _stats_page(
     is_admin: bool = False,
 ) -> HTMLResponse:
     overall = db.overall_counts(channel=channel)
+    # Where the admission round of programme answers came from (#165): since
+    # #161 an unstated round is assumed rather than asked about, so these
+    # turns no longer show up as "Clarification asked" in the chart.
+    rounds = db.admission_source_stats(channel=channel)
+    rounds_html = (
+        '<p class="stats-summary" data-i18n="stats.rounds" '
+        + " ".join(f'data-{src}="{n}"' for src, n in rounds["by_source"].items())
+        + f' data-replies="{rounds["replies"]}"></p>'
+        if rounds["total"]
+        else ""
+    )
     by_topic = db.stats_by_topic(channel=channel)
     static_prefix = _join_base(base_path, "/static")
     home = _join_base(base_path, "/") or "/"
@@ -1652,6 +1671,7 @@ def _stats_page(
    data-answered="{overall["answered"]}"
    data-latency="{overall["avg_latency_ms"]}"
    data-anon="{overall["anon"]}"></p>
+{rounds_html}
 
 <section class="stats-charts">
   <div class="stats-controls">
