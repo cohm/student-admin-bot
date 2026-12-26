@@ -438,6 +438,10 @@ class StudentBot:
             ttft_ms=result.ttft_ms,
             gen_tps=result.gen_tps,
             llm_model=self.cfg.active_model().identifier,
+            admission_term=result.admission_term_used,
+            admission_term_source=result.admission_term_source,
+            assumed_round_reply=result.assumed_round_reply,
+            admission_term_in_answer=result.admission_term_in_answer,
         )
 
         # Topic classification runs AFTER the user has their answer so it
